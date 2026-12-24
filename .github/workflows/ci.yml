@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: sudo apt-get update && sudo apt-get install -y gawk
+      - run: uv sync --frozen --extra dev --python ${{ matrix.python }}
+      - run: uv run --no-sync ruff check .
+      - run: uv run --no-sync ruff format --check .
+      - name: Kernel must provide Landlock, or those tests would be skipped
+        run: uv run --no-sync python -c "from server.sandbox import landlock_abi as abi; print('Landlock ABI', abi()); assert abi()"
+      - run: uv run --no-sync pytest tests -q --cov=. --cov-report=term
+
+  image:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t log-anomaly-env .
+      - name: Start the server as shipped, but refuse to run without Landlock
+        run: |
+          docker run -d --name env -p 8000:8000 -e LOG_ANOMALY_REQUIRE_LANDLOCK=1 log-anomaly-env
+          for _ in $(seq 60); do curl -fs localhost:8000/health && break; sleep 1; done
+      - name: Play an episode over HTTP
+        run: |
+          set -euo pipefail
+          json='content-type: application/json'
+          curl -fsS localhost:8000/reset -H "$json" -d '{"difficulty":"hard","seed":1}' | jq -e '.episode_id'
+          curl -fsS localhost:8000/step -H "$json" -d '{"action_type":"bash","command":"wc -l log.txt"}' \
+            | tee /dev/stderr | jq -e '.observation.exit_code == 0'
+          curl -fsS localhost:8000/step -H "$json" -d '{"action_type":"bash","command":"cat /etc/passwd"}' \
+            | jq -e '.observation.exit_code != 0'
+          curl -fsS localhost:8000/baseline -H "$json" -d '{"episodes":2}' | tee /dev/stderr | jq -e '.overall > 0.9'
+      - if: failure()
+        run: docker logs env
