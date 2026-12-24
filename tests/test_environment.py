@@ -7,22 +7,17 @@ Run with: pytest tests/ -v
 import pytest
 import os
 import tempfile
-import shutil
-from datetime import datetime
 
 from models import (
     InvestigationAction,
-    InvestigationObservation,
-    InvestigationState,
     DifficultyLevel,
     AnomalyType,
     SubmitAnswer,
     BashCommand,
-    LogLine,
 )
 from log_utils import LogParser, AnomalyInjector, generate_synthetic_log
 from grader import InvestigationGrader, TaskGenerator, calculate_summary_stats
-from server.log_anomaly_environment import LogAnomalyEnvironment, InvestigationEpisode
+from server.log_anomaly_environment import LogAnomalyEnvironment
 
 
 class TestLogParser:
@@ -342,7 +337,7 @@ class TestIntegration:
         env = LogAnomalyEnvironment()
 
         # Reset
-        obs = env.reset(difficulty="easy", seed=999)
+        env.reset(difficulty="easy", seed=999)
         episode_id = env.state.episode_id
         gt = env.episode.ground_truth  # Access via episode object
 

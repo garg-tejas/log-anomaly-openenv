@@ -5,10 +5,11 @@ This module provides the grading functionality for evaluating agent
 performance on log anomaly investigation tasks.
 """
 
+import re
 import sys
 import os
 from datetime import datetime
-from typing import Dict, Any, Optional
+from typing import Any, Dict, Iterable, Optional
 
 # Support both package and direct execution modes
 if __package__:
@@ -18,6 +19,7 @@ if __package__:
         TYPE_WEIGHT,
         WINDOW_WEIGHT,
         EFFICIENCY_WEIGHT,
+        MAX_STEPS,
         REWARD_TIMEOUT,
         REWARD_WRONG_TYPE_PENALTY,
         REWARD_WRONG_COMPONENT_PENALTY,
@@ -36,6 +38,7 @@ else:
         TYPE_WEIGHT,
         WINDOW_WEIGHT,
         EFFICIENCY_WEIGHT,
+        MAX_STEPS,
         REWARD_TIMEOUT,
         REWARD_WRONG_TYPE_PENALTY,
         REWARD_WRONG_COMPONENT_PENALTY,
@@ -76,13 +79,15 @@ class InvestigationGrader:
         prediction: Optional[SubmitAnswer],
         ground_truth: Dict[str, Any],
         steps_used: int,
-        total_steps: int = 15,
+        total_steps: int = MAX_STEPS,
     ) -> EpisodeResult:
         """
         Grade an episode with uniform reward range (0.0 to 1.0).
 
         Reward calculation:
         - Base: weighted sum of component, type, window, efficiency scores (0-1)
+        - Efficiency counts in proportion to how correct the answer is, so guessing
+          on step one earns nothing for being fast
         - Small penalties: wrong type/component (-0.1 each), decoy match (-0.1)
         - Small bonus: perfect answer + high efficiency (up to +0.2)
         - All outputs clamped to [0.0, 1.0] range
@@ -119,6 +124,7 @@ class InvestigationGrader:
         component_score = self._grade_component(
             prediction.component,
             str(ground_truth.get("component", "")),
+            ground_truth.get("components"),
         )
 
         # Calculate type score
@@ -143,11 +149,14 @@ class InvestigationGrader:
 
         # === REWARD CALCULATION (0.0 to 1.0) ===
         # Start with weighted base score
-        base_reward = (
+        correctness = (
             component_score * self.COMPONENT_WEIGHT
             + type_score * self.TYPE_WEIGHT
             + window_score * self.WINDOW_WEIGHT
-            + efficiency_score * self.EFFICIENCY_WEIGHT
+        )
+        max_correctness = self.COMPONENT_WEIGHT + self.TYPE_WEIGHT + self.WINDOW_WEIGHT
+        base_reward = correctness + (
+            efficiency_score * self.EFFICIENCY_WEIGHT * (correctness / max_correctness)
         )
 
         # Apply small penalties for wrong answers
@@ -202,15 +211,19 @@ class InvestigationGrader:
         self,
         predicted: str,
         actual: str,
+        known: Optional[Iterable[str]] = None,
     ) -> float:
         """
         Grade component identification.
 
-        Returns 1.0 for exact match, partial credit for partial matches.
+        Returns 1.0 for an exact match. Partial credit needs a name that points to
+        one component only: "service" or "service_a service_b" would otherwise
+        score 0.75 on every episode without any investigation.
 
         Args:
             predicted: Predicted component name
             actual: Actual component name
+            known: Every component in this episode's log, if available
 
         Returns:
             Score between 0.0 and 1.0
@@ -224,15 +237,21 @@ class InvestigationGrader:
         if predicted == actual:
             return 1.0
 
-        # Check for substring match
-        if predicted in actual or actual in predicted:
-            return 0.75
+        # A list of names is a hedge, not an answer
+        if re.search(r"[\s,;|/]", predicted) or len(predicted) < 3:
+            return 0.0
 
-        # Check for common prefix
-        if predicted.split("_")[-1] == actual.split("_")[-1]:
-            return 0.5
+        def credit(name: str) -> float:
+            if predicted in name or name in predicted:
+                return 0.75
+            if predicted.split("_")[-1] == name.split("_")[-1]:
+                return 0.5
+            return 0.0
 
-        return 0.0
+        rivals = {str(name).lower().strip() for name in known or ()} - {actual}
+        if any(credit(name) >= credit(actual) for name in rivals):
+            return 0.0
+        return credit(actual)
 
     def _grade_type(
         self,
@@ -299,23 +318,12 @@ class InvestigationGrader:
         if union <= 0:
             return 0.0
 
-        iou = intersection / union
-
-        # Bonus for precision (narrow windows that still cover the anomaly)
-        pred_duration = (pred_end_dt - pred_start_dt).total_seconds()
-        actual_duration = (actual_end_dt - actual_start_dt).total_seconds()
-
-        if pred_duration > 0:
-            precision = actual_duration / pred_duration
-            # Score is IoU weighted by how well the prediction captures the anomaly
-            return iou * (0.7 + 0.3 * min(precision, 1.0))
-
-        return iou
+        return intersection / union
 
     def _grade_efficiency(
         self,
         steps_used: int,
-        total_steps: int = 15,
+        total_steps: int = MAX_STEPS,
     ) -> float:
         """
         Grade investigation efficiency.
@@ -366,6 +374,8 @@ class InvestigationGrader:
 
         pred_type = prediction.anomaly_type.value
         pred_component = prediction.component.lower().strip()
+        if not pred_component:
+            return False
 
         for decoy in decoys:
             decoy_type = decoy.get("anomaly_type", "")

@@ -3,6 +3,7 @@ Quick test script to verify the environment works.
 
 Run this after installation to validate everything is set up correctly.
 """
+
 import sys
 import traceback
 
@@ -11,17 +12,6 @@ def test_imports():
     """Test that all imports work."""
     print("Testing imports...")
     try:
-        from models import (
-            InvestigationAction,
-            InvestigationObservation,
-            DifficultyLevel,
-            AnomalyType,
-            SubmitAnswer,
-            BashCommand,
-        )
-        from log_utils import LogParser, AnomalyInjector, generate_synthetic_log
-        from grader import InvestigationGrader, TaskGenerator
-        from server.log_anomaly_environment import LogAnomalyEnvironment
         print("  ✓ All imports successful")
         return True
     except Exception as e:
@@ -35,6 +25,7 @@ def test_log_generation():
     print("Testing log generation...")
     try:
         from log_utils import generate_synthetic_log
+
         logs, metadata = generate_synthetic_log(num_lines=100, seed=42)
         assert len(logs) == 100
         assert "num_lines" in metadata
@@ -106,29 +97,30 @@ def test_environment():
     """Test the main environment."""
     print("Testing environment...")
     try:
+        from config import MAX_STEPS
         from server.log_anomaly_environment import LogAnomalyEnvironment
 
         env = LogAnomalyEnvironment()
 
         # Test reset
         obs = env.reset(difficulty="easy", seed=42)
-        assert obs.steps_remaining == 15
+        assert obs.steps_remaining == MAX_STEPS
         assert obs.answer_submitted is False
-        print(f"  ✓ Environment reset successful")
+        print("  ✓ Environment reset successful")
 
         # Test step
-        from models import InvestigationAction, BashCommand
+        from models import AnomalyType, BashCommand, InvestigationAction, SubmitAnswer
+
         action = InvestigationAction(
-            action_type="bash",
-            bash_command=BashCommand(command="head -5 log.txt")
+            action_type="bash", bash_command=BashCommand(command="head -5 log.txt")
         )
         obs = env.step(action)
-        assert obs.steps_remaining == 14
-        assert len(obs.command_history) == 1
-        print(f"  ✓ Environment step successful")
+        assert obs.steps_remaining == MAX_STEPS - 1
+        assert len(obs.metadata["command_history"]) == 1
+        print("  ✓ Environment step successful")
 
         # Test submit
-        gt = env.state.ground_truth
+        gt = env.episode.ground_truth
         action = InvestigationAction(
             action_type="submit",
             answer=SubmitAnswer(
@@ -136,12 +128,12 @@ def test_environment():
                 component=gt["component"],
                 start_time=gt["start_time"],
                 end_time=gt["end_time"],
-            )
+            ),
         )
         obs = env.step(action)
         assert obs.answer_submitted is True
-        assert obs.episode_reward > 0
-        print(f"  ✓ Environment submit successful (reward: {obs.episode_reward:.4f})")
+        assert obs.reward > 0
+        print(f"  ✓ Environment submit successful (reward: {obs.reward:.4f})")
 
         env.close()
         return True

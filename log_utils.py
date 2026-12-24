@@ -16,12 +16,12 @@ from dataclasses import dataclass
 
 # Support both package and direct execution modes
 if __package__:
-    from .models import AnomalyType, DifficultyLevel, LogLine
+    from .models import AnomalyType, LogLine
     from .config import get_logger
 else:
     # Direct execution mode
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    from models import AnomalyType, DifficultyLevel, LogLine
+    from models import AnomalyType, LogLine
     from config import get_logger
 
 # Set up logging for this module
@@ -134,7 +134,6 @@ class LogParser:
 
     def _parse_json(self, line: str) -> LogLine:
         """Parse JSON log format."""
-        import json
 
         try:
             data = json.loads(line)
@@ -206,8 +205,8 @@ class LogParser:
             lines=lines,
             start_time=min(timestamps) if timestamps else datetime.now(),
             end_time=max(timestamps) if timestamps else datetime.now(),
-            components=list(set(l.component for l in lines)),
-            severities=list(set(l.severity for l in lines)),
+            components=sorted({line.component for line in lines}),
+            severities=sorted({line.severity for line in lines}),
         )
 
 
@@ -265,6 +264,37 @@ class AnomalyInjector:
         else:
             raise ValueError(f"Unknown anomaly type: {anomaly_type}")
 
+    @staticmethod
+    def _components(logs: List[LogLine]) -> List[str]:
+        """Known components, sorted: set order changes with PYTHONHASHSEED between processes."""
+        return sorted({line.component for line in logs if line.component != "unknown"})
+
+    def _random_window(self, total: int, min_frac: float, max_frac: float) -> Tuple[int, int]:
+        """
+        Pick a window of random length and position inside the middle 90% of the log.
+
+        A fixed window would let an agent score full marks for timing without
+        reading a single line of the anomaly.
+        """
+        size = max(2, int(total * self.rng.uniform(min_frac, max_frac)))
+        start = self.rng.randint(total // 20, max(total // 20, total - total // 20 - size))
+        return start, min(start + size, total)
+
+    @staticmethod
+    def _merge(logs: List[LogLine], inserts: Dict[int, List[LogLine]]) -> List[LogLine]:
+        """Insert lines after the given original indices, keeping time order intact."""
+        merged: List[LogLine] = []
+        for i, line in enumerate(logs):
+            merged.append(line)
+            merged.extend(inserts.get(i, []))
+        return merged
+
+    @staticmethod
+    def _evidence_window(inserts: Dict[int, List[LogLine]]) -> Dict[str, str]:
+        """Ground-truth window: the first to the last line that shows the anomaly."""
+        stamps = [line.timestamp for lines in inserts.values() for line in lines]
+        return {"start_time": min(stamps), "end_time": max(stamps)}
+
     def _inject_error_spike(
         self, logs: List[LogLine], intensity: float
     ) -> Tuple[List[LogLine], Dict[str, Any]]:
@@ -272,45 +302,29 @@ class AnomalyInjector:
         if not logs:
             return logs, {}
 
-        # Find a suitable component and time window
-        components = list(set(l.component for l in logs if l.component != "unknown"))
-        if not components:
-            components = ["component_a"]
+        target_component = self.rng.choice(self._components(logs) or ["component_a"])
 
-        target_component = self.rng.choice(components)
-
-        # Define time window (middle 60% of logs)
+        # Define time window (somewhere in the middle 60% of logs)
         start_idx = len(logs) // 5
         end_idx = len(logs) * 4 // 5
         window_size = int((end_idx - start_idx) * intensity * 0.5) + 1
-
         window_start = self.rng.randint(start_idx, end_idx - window_size)
-        window_end = window_start + window_size
+        window = range(window_start, window_start + window_size)
 
-        # Generate error messages
-        modified_logs = []
-        for i, log in enumerate(logs):
-            if window_start <= i < window_end and log.component == target_component:
-                # Inject error lines
-                error_rate = intensity * 0.8 + 0.2
-                if self.rng.random() < error_rate:
-                    error_msg = self._generate_error_message(target_component, log.timestamp)
-                    modified_logs.append(error_msg)
-            modified_logs.append(log)
+        # Errors ride along with the component's own traffic
+        error_rate = intensity * 0.8 + 0.2
+        slots = [i for i in window if logs[i].component == target_component]
+        hits = [i for i in slots if self.rng.random() < error_rate]
+        if len(hits) < 2:  # sparse component: still guarantee a visible spike
+            hits = list(window)[:: max(1, window_size // 8)]
+        inserts = {
+            i: [self._generate_error_message(target_component, logs[i].timestamp)] for i in hits
+        }
 
-        # Adjust indices to account for inserted lines
-        actual_window_start = window_start
-        actual_window_end = window_start + sum(
-            1 for i in range(window_start, window_end) if logs[i].component == target_component
-        )
-
-        return modified_logs, {
+        return self._merge(logs, inserts), {
             "anomaly_type": AnomalyType.ERROR_SPIKE.value,
             "component": target_component,
-            "start_time": logs[window_start].timestamp
-            if window_start < len(logs)
-            else logs[0].timestamp,
-            "end_time": logs[min(window_end, len(logs) - 1)].timestamp,
+            **self._evidence_window(inserts),
             "intensity": intensity,
         }
 
@@ -321,10 +335,7 @@ class AnomalyInjector:
         if not logs:
             return logs, {}
 
-        components = list(set(l.component for l in logs if l.component != "unknown"))
-        if not components:
-            components = ["jvm"]
-
+        components = self._components(logs) or ["jvm"]
         target_component = self.rng.choice(
             [
                 c
@@ -334,75 +345,63 @@ class AnomalyInjector:
             or components
         )
 
-        # Define gradual increase window
-        start_idx = len(logs) // 5
-        end_idx = len(logs) * 4 // 5
-        window_size = end_idx - start_idx
+        start_idx, end_idx = self._random_window(len(logs), 0.25, 0.6)
 
-        # Generate memory leak pattern
-        modified_logs = []
+        # Heap climbs steadily across the window
+        inserts = {}
         leak_values = []
+        for i in range(start_idx, end_idx):
+            progress = (i - start_idx) / (end_idx - start_idx)
+            leak_value = int(500 + progress * 2000 * intensity + self.rng.gauss(0, 50))
+            leak_values.append(leak_value)
+            inserts[i] = [
+                self._generate_memory_log(target_component, logs[i].timestamp, leak_value)
+            ]
 
-        for i, log in enumerate(logs):
-            if start_idx <= i < end_idx:
-                # Generate increasing memory values
-                progress = (i - start_idx) / window_size
-                leak_value = int(500 + progress * 2000 * intensity + self.rng.gauss(0, 50))
-                leak_values.append(leak_value)
-
-                # Add memory log line
-                memory_msg = self._generate_memory_log(target_component, log.timestamp, leak_value)
-                modified_logs.append(memory_msg)
-            modified_logs.append(log)
-
-        return modified_logs, {
+        return self._merge(logs, inserts), {
             "anomaly_type": AnomalyType.MEMORY_LEAK.value,
             "component": target_component,
-            "start_time": logs[start_idx].timestamp if start_idx < len(logs) else logs[0].timestamp,
-            "end_time": logs[min(end_idx, len(logs) - 1)].timestamp,
+            **self._evidence_window(inserts),
             "intensity": intensity,
-            "peak_memory": max(leak_values) if leak_values else 0,
+            "peak_memory": max(leak_values),
         }
 
     def _inject_service_dropout(
         self, logs: List[LogLine], intensity: float
     ) -> Tuple[List[LogLine], Dict[str, Any]]:
-        """Inject service dropout anomaly (absence of expected logs)."""
+        """
+        Inject service dropout anomaly (absence of expected logs).
+
+        Raises ValueError if no component logs often enough for a gap to be visible.
+        """
         if not logs:
             return logs, {}
 
-        components = list(set(l.component for l in logs if l.component != "unknown"))
-        if not components:
-            return logs, {}
+        by_component = {
+            c: [i for i, line in enumerate(logs) if line.component == c]
+            for c in self._components(logs)
+        }
+        candidates = [c for c, indices in by_component.items() if len(indices) >= 10]
+        if not candidates:
+            raise ValueError("no component has enough lines for a visible dropout")
+        target_component = self.rng.choice(candidates)
+        component_indices = by_component[target_component]
 
-        target_component = self.rng.choice(components)
-
-        # Find contiguous segment of this component's logs
-        component_indices = [i for i, l in enumerate(logs) if l.component == target_component]
-        if len(component_indices) < 10:
-            return logs, {}
-
-        # Choose dropout window
+        # Choose dropout window, keeping traffic on both sides of the gap
         window_size = max(int(len(component_indices) * intensity * 0.4), 5)
-        start_pos = self.rng.randint(0, len(component_indices) - window_size - 1)
+        start_pos = self.rng.randint(1, len(component_indices) - window_size - 1)
+        dropped = component_indices[start_pos : start_pos + window_size]
 
-        dropout_start = component_indices[start_pos]
-        dropout_end = component_indices[min(start_pos + window_size, len(component_indices) - 1)]
-
-        # Remove logs in the window (simulate dropout)
-        modified_logs = [
-            log
-            for i, log in enumerate(logs)
-            if not (dropout_start <= i <= dropout_end and log.component == target_component)
-        ]
+        removed = set(dropped)
+        modified_logs = [line for i, line in enumerate(logs) if i not in removed]
 
         return modified_logs, {
             "anomaly_type": AnomalyType.SERVICE_DROPOUT.value,
             "component": target_component,
-            "start_time": logs[dropout_start].timestamp,
-            "end_time": logs[dropout_end].timestamp,
+            "start_time": logs[dropped[0]].timestamp,
+            "end_time": logs[dropped[-1]].timestamp,
             "intensity": intensity,
-            "lines_dropped": dropout_end - dropout_start + 1,
+            "lines_dropped": len(dropped),
         }
 
     def _generate_error_message(self, component: str, timestamp: str) -> LogLine:
@@ -415,23 +414,25 @@ class AnomalyInjector:
             f"Timeout waiting for response from {component}",
             f"Resource exhaustion in {component}",
         ]
+        message = self.rng.choice(errors)
         return LogLine(
             timestamp=timestamp,
             severity="ERROR",
             component=component,
-            message=self.rng.choice(errors),
-            raw_line=f"{timestamp} ERROR {component} {self.rng.choice(errors)}",
+            message=message,
+            raw_line=f"{timestamp} ERROR {component} {message}",
         )
 
     def _generate_memory_log(self, component: str, timestamp: str, memory_mb: int) -> LogLine:
         """Generate a memory-related log message."""
         gc_pause = memory_mb * 0.1 + self.rng.gauss(0, 10)
+        message = f"GC[ParNew]: {gc_pause:.1f}ms, heap: {memory_mb}->{memory_mb - 100}MB"
         return LogLine(
             timestamp=timestamp,
             severity="WARN",
             component=component,
-            message=f"GC pause: {gc_pause:.1f}ms, Heap: {memory_mb}MB / 4096MB",
-            raw_line=f"{timestamp} WARN {component} GC[ParNew]: {gc_pause:.1f}ms, heap: {memory_mb}->{memory_mb - 100}MB",
+            message=message,
+            raw_line=f"{timestamp} WARN {component} {message}",
         )
 
     def _inject_cascade_failure(
@@ -444,51 +445,40 @@ class AnomalyInjector:
         if not logs:
             return logs, {}
 
-        components = list(set(l.component for l in logs if l.component != "unknown"))
+        components = self._components(logs)
         if len(components) < 3:
             components = ["service_a", "service_b", "service_c"]
 
-        # Select cascade chain
-        num_cascade = min(3, len(components))
-        cascade_chain = self.rng.sample(components, num_cascade)
+        # Select cascade chain; the first component is the root cause
+        cascade_chain = self.rng.sample(components, 3)
 
-        # Define cascade timing with delays between stages
-        start_idx = len(logs) // 4
-        end_idx = len(logs) * 3 // 4
-        cascade_duration = end_idx - start_idx
-        stage_duration = cascade_duration // (num_cascade + 1)
-
-        modified_logs = list(logs)
+        # The stages split one window between them, each starting where the last ended
+        start_idx, end_idx = self._random_window(len(logs), 0.3, 0.6)
+        bounds = [start_idx + (end_idx - start_idx) * k // 3 for k in range(4)]
+        inserts: Dict[int, List[LogLine]] = {}
         cascade_stages = []
 
         for stage, component in enumerate(cascade_chain):
-            stage_start = start_idx + stage * stage_duration
-            stage_end = stage_start + stage_duration
-
-            # Inject errors for this stage
-            for i in range(stage_start, min(stage_end, len(modified_logs))):
-                if self.rng.random() < intensity * 0.7:
-                    error_log = self._generate_cascade_error(
-                        component, cascade_chain, stage, logs[i].timestamp
-                    )
-                    modified_logs.insert(i + 1, error_log)
-
+            stage_range = range(bounds[stage], bounds[stage + 1])
+            hits = [i for i in stage_range if self.rng.random() < intensity * 0.7]
+            hits = hits or [bounds[stage]]
+            for i in hits:
+                inserts[i] = [
+                    self._generate_cascade_error(component, cascade_chain, stage, logs[i].timestamp)
+                ]
             cascade_stages.append(
                 {
                     "component": component,
-                    "start_time": logs[stage_start].timestamp
-                    if stage_start < len(logs)
-                    else logs[0].timestamp,
-                    "end_time": logs[min(stage_end, len(logs) - 1)].timestamp,
+                    "start_time": logs[hits[0]].timestamp,
+                    "end_time": logs[hits[-1]].timestamp,
                 }
             )
 
-        return modified_logs, {
+        return self._merge(logs, inserts), {
             "anomaly_type": AnomalyType.CASCADE_FAILURE.value,
             "component": cascade_chain[0],  # Primary component
             "cascade_chain": cascade_chain,
-            "start_time": logs[start_idx].timestamp if start_idx < len(logs) else logs[0].timestamp,
-            "end_time": logs[min(end_idx, len(logs) - 1)].timestamp,
+            **self._evidence_window(inserts),
             "intensity": intensity,
             "cascade_stages": cascade_stages,
         }
@@ -533,43 +523,28 @@ class AnomalyInjector:
         if not logs:
             return logs, {}
 
-        components = list(set(l.component for l in logs if l.component != "unknown"))
-        if not components:
-            components = ["api_gateway"]
+        target_component = self.rng.choice(self._components(logs) or ["api_gateway"])
 
-        target_component = self.rng.choice(components)
-
-        # Define degradation window
-        start_idx = len(logs) // 5
-        end_idx = len(logs) * 4 // 5
-        window_size = end_idx - start_idx
-
-        modified_logs = []
+        start_idx, end_idx = self._random_window(len(logs), 0.25, 0.6)
+        inserts = {}
         latency_values = []
 
-        for i, log in enumerate(logs):
-            modified_logs.append(log)
+        for i in range(start_idx, end_idx):
+            progress = (i - start_idx) / (end_idx - start_idx)
+            base_latency = 50 + progress * 500 * intensity
+            latency = base_latency + self.rng.gauss(0, base_latency * 0.1)
+            latency_values.append(latency)
+            inserts[i] = [
+                self._generate_latency_log(target_component, logs[i].timestamp, latency, intensity)
+            ]
 
-            if start_idx <= i < end_idx:
-                progress = (i - start_idx) / window_size
-                # Exponential latency growth
-                base_latency = 50 + progress * 500 * intensity
-                latency = base_latency + self.rng.gauss(0, base_latency * 0.1)
-                latency_values.append(latency)
-
-                latency_log = self._generate_latency_log(
-                    target_component, log.timestamp, latency, intensity
-                )
-                modified_logs.append(latency_log)
-
-        return modified_logs, {
+        return self._merge(logs, inserts), {
             "anomaly_type": AnomalyType.LATENCY_DEGRADATION.value,
             "component": target_component,
-            "start_time": logs[start_idx].timestamp if start_idx < len(logs) else logs[0].timestamp,
-            "end_time": logs[min(end_idx, len(logs) - 1)].timestamp,
+            **self._evidence_window(inserts),
             "intensity": intensity,
-            "peak_latency": max(latency_values) if latency_values else 0,
-            "avg_latency": sum(latency_values) / len(latency_values) if latency_values else 0,
+            "peak_latency": max(latency_values),
+            "avg_latency": sum(latency_values) / len(latency_values),
         }
 
     def _generate_latency_log(
@@ -597,46 +572,39 @@ class AnomalyInjector:
         if not logs:
             return logs, {}
 
-        # Auth anomalies typically come from auth_service or similar
-        components = list(set(l.component for l in logs if l.component != "unknown"))
+        # Prefer a component that sounds like it handles logins, if there is one
+        components = self._components(logs) or ["auth_service"]
         auth_component = self.rng.choice(
-            [c for c in components if "auth" in c.lower() or "login" in c.lower()]
-            or ["auth_service"]
+            [c for c in components if "auth" in c.lower() or "login" in c.lower()] or components
         )
 
-        # Define anomaly window
-        start_idx = len(logs) // 4
-        end_idx = len(logs) * 3 // 4
-        window_size = end_idx - start_idx
+        start_idx, end_idx = self._random_window(len(logs), 0.25, 0.6)
 
         # Generate suspicious source
         attacker_ip = f"192.168.{self.rng.randint(1, 254)}.{self.rng.randint(1, 254)}"
         target_user = self.rng.choice(["admin", "root", "deploy", "service_account", "user_1"])
 
-        modified_logs = []
-        failed_attempts = 0
+        # Failed attempts arrive at irregular intervals
+        hits = [i for i in range(start_idx, end_idx) if self.rng.random() < intensity * 0.3]
+        if len(hits) < 2:
+            hits = [start_idx, end_idx - 1]
+        inserts = {
+            i: [
+                self._generate_auth_failure(
+                    auth_component, logs[i].timestamp, attacker_ip, target_user
+                )
+            ]
+            for i in hits
+        }
 
-        for i, log in enumerate(logs):
-            modified_logs.append(log)
-
-            if start_idx <= i < end_idx:
-                # Inject failed auth attempts at irregular intervals
-                if self.rng.random() < intensity * 0.3:
-                    failed_attempts += 1
-                    auth_log = self._generate_auth_failure(
-                        auth_component, log.timestamp, attacker_ip, target_user
-                    )
-                    modified_logs.append(auth_log)
-
-        return modified_logs, {
+        return self._merge(logs, inserts), {
             "anomaly_type": AnomalyType.AUTH_ANOMALY.value,
             "component": auth_component,
-            "start_time": logs[start_idx].timestamp if start_idx < len(logs) else logs[0].timestamp,
-            "end_time": logs[min(end_idx, len(logs) - 1)].timestamp,
+            **self._evidence_window(inserts),
             "intensity": intensity,
             "source_ip": attacker_ip,
             "target_user": target_user,
-            "failed_attempts": failed_attempts,
+            "failed_attempts": len(hits),
         }
 
     def _generate_auth_failure(
@@ -695,7 +663,7 @@ class AnomalyInjector:
             return self.inject(logs, primary_anomaly, intensity, seed)
 
         # Get available components
-        components = list(set(l.component for l in logs if l.component != "unknown"))
+        components = self._components(logs)
         if len(components) < 2:
             components = [f"service_{chr(97 + i)}" for i in range(4)]
 
@@ -724,7 +692,7 @@ class AnomalyInjector:
             decoy_intensity = intensity * (0.3 + self.rng.random() * 0.3)
 
             # Inject decoy (we use a separate seed to get different windows)
-            decoy_seed = (seed + i + 100) if seed else None
+            decoy_seed = seed + i + 100 if seed is not None else None
 
             # Temporarily modify the logs to inject decoy
             # We need to inject into different time windows
@@ -788,93 +756,49 @@ class AnomalyInjector:
         if seed is not None:
             self.rng = random.Random(seed)
 
-        # Determine available time regions (avoid primary window)
-        # We'll use either first 1/4 or last 1/4 of logs
-        total_lines = len(logs)
-        use_early_window = self.rng.choice([True, False])
+        # Use the stretch before or after the primary window when there is room
+        inside = [
+            i
+            for i, line in enumerate(logs)
+            if primary_gt.get("start_time", "") <= line.timestamp <= primary_gt.get("end_time", "")
+        ]
+        first, last = (inside[0], inside[-1]) if inside else (len(logs) // 2, len(logs) // 2)
+        regions = [r for r in (range(0, first), range(last + 1, len(logs))) if len(r) >= 20]
+        region = self.rng.choice(regions or [range(len(logs))])
 
-        if use_early_window:
-            start_idx = 0
-            end_idx = total_lines // 4
-        else:
-            start_idx = total_lines * 3 // 4
-            end_idx = total_lines
+        count = max(2, int(len(region) * intensity * 0.1))
+        ip = f"10.0.{self.rng.randint(1, 254)}.{self.rng.randint(1, 254)}"
 
-        # Extract subset of logs for decoy injection
-        decoy_logs = logs[start_idx:end_idx]
+        def make_line(timestamp: str) -> LogLine:
+            if decoy_type == AnomalyType.ERROR_SPIKE:
+                return self._generate_error_message(target_component, timestamp)
+            if decoy_type == AnomalyType.LATENCY_DEGRADATION:
+                latency_ms = 100 + self.rng.random() * 200  # Moderate, not climbing
+                return self._generate_latency_log(
+                    target_component, timestamp, latency_ms, intensity
+                )
+            if decoy_type == AnomalyType.MEMORY_LEAK:
+                memory_mb = 500 + self.rng.randint(0, 300)  # Random, not increasing
+                return self._generate_memory_log(target_component, timestamp, memory_mb)
+            if decoy_type == AnomalyType.AUTH_ANOMALY:
+                return self._generate_auth_failure(target_component, timestamp, ip, "user_test")
+            message = f"Potential issue detected in {target_component}"
+            return LogLine(
+                timestamp=timestamp,
+                severity="WARN",
+                component=target_component,
+                message=message,
+                raw_line=f"{timestamp} WARN {target_component} {message}",
+            )
 
-        # Generate decoy patterns based on type
-        modified_logs = list(logs)
-        decoy_gt = {
+        picks = sorted(self.rng.sample(region, min(count, len(region))))
+        inserts = {i: [make_line(logs[i].timestamp)] for i in picks}
+        return self._merge(logs, inserts), {
             "anomaly_type": decoy_type.value,
             "component": target_component,
             "intensity": intensity,
+            **self._evidence_window(inserts),
         }
-
-        if decoy_type == AnomalyType.ERROR_SPIKE:
-            # Inject a few error messages
-            num_errors = max(2, int(len(decoy_logs) * intensity * 0.1))
-            for _ in range(num_errors):
-                idx = self.rng.randint(start_idx, min(end_idx - 1, len(modified_logs) - 1))
-                error_msg = self._generate_error_message(target_component, logs[idx].timestamp)
-                modified_logs.insert(idx + 1, error_msg)
-            decoy_gt["start_time"] = logs[start_idx].timestamp if start_idx < len(logs) else ""
-            decoy_gt["end_time"] = logs[min(end_idx, len(logs) - 1)].timestamp
-
-        elif decoy_type == AnomalyType.LATENCY_DEGRADATION:
-            # Inject a few latency warnings
-            num_latency = max(2, int(len(decoy_logs) * intensity * 0.1))
-            for _ in range(num_latency):
-                idx = self.rng.randint(start_idx, min(end_idx - 1, len(modified_logs) - 1))
-                latency_ms = 100 + self.rng.random() * 200  # Moderate latency
-                latency_msg = self._generate_latency_log(
-                    target_component, logs[idx].timestamp, latency_ms, intensity
-                )
-                modified_logs.insert(idx + 1, latency_msg)
-            decoy_gt["start_time"] = logs[start_idx].timestamp if start_idx < len(logs) else ""
-            decoy_gt["end_time"] = logs[min(end_idx, len(logs) - 1)].timestamp
-
-        elif decoy_type == AnomalyType.MEMORY_LEAK:
-            # Inject a few memory warnings (but not a leak pattern)
-            num_mem = max(2, int(len(decoy_logs) * intensity * 0.1))
-            for _ in range(num_mem):
-                idx = self.rng.randint(start_idx, min(end_idx - 1, len(modified_logs) - 1))
-                mem_val = 500 + self.rng.randint(0, 300)  # Random, not increasing
-                mem_msg = self._generate_memory_log(target_component, logs[idx].timestamp, mem_val)
-                modified_logs.insert(idx + 1, mem_msg)
-            decoy_gt["start_time"] = logs[start_idx].timestamp if start_idx < len(logs) else ""
-            decoy_gt["end_time"] = logs[min(end_idx, len(logs) - 1)].timestamp
-
-        elif decoy_type == AnomalyType.AUTH_ANOMALY:
-            # Inject a few auth failures (but not a sustained attack)
-            num_auth = max(2, int(len(decoy_logs) * intensity * 0.1))
-            decoy_ip = f"10.0.{self.rng.randint(1, 254)}.{self.rng.randint(1, 254)}"
-            for _ in range(num_auth):
-                idx = self.rng.randint(start_idx, min(end_idx - 1, len(modified_logs) - 1))
-                auth_msg = self._generate_auth_failure(
-                    target_component, logs[idx].timestamp, decoy_ip, "user_test"
-                )
-                modified_logs.insert(idx + 1, auth_msg)
-            decoy_gt["start_time"] = logs[start_idx].timestamp if start_idx < len(logs) else ""
-            decoy_gt["end_time"] = logs[min(end_idx, len(logs) - 1)].timestamp
-
-        else:
-            # For other types, inject generic warnings
-            num_warns = max(2, int(len(decoy_logs) * intensity * 0.1))
-            for _ in range(num_warns):
-                idx = self.rng.randint(start_idx, min(end_idx - 1, len(modified_logs) - 1))
-                warn_msg = LogLine(
-                    timestamp=logs[idx].timestamp,
-                    severity="WARN",
-                    component=target_component,
-                    message=f"Potential issue detected in {target_component}",
-                    raw_line=f"{logs[idx].timestamp} WARN {target_component} Potential issue detected",
-                )
-                modified_logs.insert(idx + 1, warn_msg)
-            decoy_gt["start_time"] = logs[start_idx].timestamp if start_idx < len(logs) else ""
-            decoy_gt["end_time"] = logs[min(end_idx, len(logs) - 1)].timestamp
-
-        return modified_logs, decoy_gt
 
 
 def generate_synthetic_log(
@@ -898,7 +822,9 @@ def generate_synthetic_log(
     components = [f"service_{chr(97 + i)}" for i in range(num_components)]
     severities = ["DEBUG", "INFO", "INFO", "INFO", "WARN"]
 
-    base_time = datetime.now() - timedelta(hours=1)
+    # Derived from the seed, not the clock, so a seed always gives the same bytes.
+    clock = random.Random(f"clock:{seed}") if seed is not None else random.Random()
+    base_time = datetime(2024, 1, 1) + timedelta(minutes=clock.randrange(366 * 24 * 60))
 
     logs = []
     for i in range(num_lines):
@@ -910,17 +836,18 @@ def generate_synthetic_log(
             f"Processing request {i}",
             f"Connection established to {rng.choice(components)}",
             f"Checkpoint reached at block {i % 100}",
-            f"Heartbeat sent to coordinator",
+            "Heartbeat sent to coordinator",
             f"Data chunk {i} transferred successfully",
         ]
+        message = rng.choice(messages)
 
         logs.append(
             LogLine(
                 timestamp=timestamp.isoformat(),
                 severity=severity,
                 component=component,
-                message=rng.choice(messages),
-                raw_line=f"{timestamp.isoformat()} {severity} {component} {rng.choice(messages)}",
+                message=message,
+                raw_line=f"{timestamp.isoformat()} {severity} {component} {message}",
             )
         )
 

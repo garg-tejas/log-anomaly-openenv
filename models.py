@@ -124,8 +124,8 @@ class LogObservation(_BaseObservation):
 
     # Episode context (returned in metadata for cleaner interface)
     # These are commonly accessed fields that we expose directly
-    steps_remaining: int = Field(default=15, description="Number of steps remaining")
-    total_steps: int = Field(default=15, description="Total steps allowed")
+    steps_remaining: int = Field(default=20, description="Number of steps remaining")
+    total_steps: int = Field(default=20, description="Total steps allowed")
     answer_submitted: bool = Field(default=False, description="Whether answer was submitted")
     task_difficulty: str = Field(default="easy", description="Current task difficulty")
 
@@ -225,7 +225,7 @@ class InvestigationObservation(BaseModel):
         default_factory=list, description="History of all commands and outputs"
     )
     steps_remaining: int = Field(..., description="Number of steps remaining")
-    total_steps: int = Field(default=15, description="Total steps allowed")
+    total_steps: int = Field(default=20, description="Total steps allowed")
     answer_submitted: bool = Field(default=False, description="Whether answer was submitted")
     task_difficulty: DifficultyLevel = Field(..., description="Current task difficulty")
     episode_reward: float = Field(default=0.0, description="Cumulative reward so far")
