@@ -15,7 +15,16 @@ tags:
 
 # Log Anomaly Investigation Environment
 
+[![CI](https://github.com/garg-tejas/log-anomaly-openenv/actions/workflows/ci.yml/badge.svg)](https://github.com/garg-tejas/log-anomaly-openenv/actions/workflows/ci.yml)
+
 A real-world OpenEnv environment for evaluating AI agents on log anomaly investigation with bash command exploration.
+
+An agent gets a shell, a log file and 20 steps. It has to work out **what** broke, **which** service caused it and **when**, and it is graded on all three.
+
+- **A sandbox built for hostile input.** Model-written commands never reach a shell. They are parsed, checked against an option-level allowlist, then run in a process confined by the Linux kernel (Landlock), without root or containers. 65 escape attempts are in the test suite.
+- **Guessing does not pay.** A blind answer averages 0.14, a guess bracketed by the first and last log line 0.41, and solving the task from the log 1.00. All three are [measured](#scripted-baselines) over 300 episodes.
+- **Reproducible to the byte.** A seed gives the same log and the same answer on every machine.
+- **Ready for RL.** Concurrent WebSocket sessions, dense shaping rewards and a TRL/GRPO client with curriculum learning.
 
 ## Why This Matters
 
@@ -41,6 +50,23 @@ This environment simulates a realistic log investigation scenario where an agent
 - **Multiple Difficulty Levels**: Easy, Medium, and Hard tasks
 - **Multi-axis Grading**: Component identification, type classification, window precision, efficiency
 - **Baseline Inference**: ReAct + Qwen baseline included
+
+## Sandbox Security
+
+The agent is untrusted code with a shell, so every command passes through independent layers:
+
+| Layer | What it does |
+| ----- | ------------ |
+| **Parse** | A small tokenizer handles quotes, pipes, `;`, `&&`, `\|\|` and globs. Substitution, variables, background jobs and file redirects are rejected. No shell is ever invoked. |
+| **Validate** | Each program has its own allowlist of options (`sort` yes, `sort -o` no; `find` yes, `find -exec` no). Every file operand must resolve inside the episode directory. |
+| **Rewrite** | `sed` always runs with `--sandbox`, and so does `awk` when gawk is installed. `xargs` is emulated so the commands it builds are validated too. |
+| **Confine** | A fresh process drops the server's environment, sets CPU, memory and output limits, then restricts itself with [Landlock](https://docs.kernel.org/userspace-api/landlock.html): read only the episode directory and system libraries, execute only the allowlisted binaries, write nothing. On newer kernels it also blocks TCP. |
+
+The suite in [`tests/test_sandbox.py`](tests/test_sandbox.py) runs every escape twice, with Landlock on and off, and separately hands forbidden commands straight to the kernel layer. Neither layer can hide a hole in the other.
+
+On kernels without Landlock (before 5.13, or where it is disabled) the validator still applies and the server logs a warning. Set `LOG_ANOMALY_REQUIRE_LANDLOCK=1` to refuse to run commands instead.
+
+**Known limits:** Landlock does not hide file metadata, and there is no separate PID or user namespace. For a public deployment, keep the container as the outer boundary.
 
 ## Architecture
 
@@ -69,6 +95,7 @@ RL training is optional and not required for Round 1 submission.
 
 - Python 3.10 or higher
 - pip or uv
+- Linux with GNU coreutils, grep, sed, findutils and awk (gawk recommended). On macOS or Windows, use Docker.
 
 ### From Source
 
@@ -140,6 +167,8 @@ The web app includes the default Playground and a custom Visualization tab for i
 
 ### Using HTTP Endpoints
 
+`/reset` returns an `episode_id`. Pass it to `/step?episode_id=...` when running several episodes at once; without it, the most recently used HTTP episode is used.
+
 ```bash
 # Start episode
 curl -X POST http://localhost:8000/reset \
@@ -164,6 +193,9 @@ curl -X POST http://localhost:8000/step \
     "start_time": "2024-01-15T10:00:00",
     "end_time": "2024-01-15T10:15:00"
   }'
+
+# Score breakdown (use the episode_id returned by /reset)
+curl http://localhost:8000/grade/$EPISODE_ID
 ```
 
 ## Environment Details
@@ -176,7 +208,7 @@ curl -X POST http://localhost:8000/step \
 
 The agent must investigate a log file to identify anomalies. An anomaly is characterized by:
 
-1. **Type**: What kind of anomaly (error spike, memory leak, service dropout)
+1. **Type**: What kind of anomaly (error spike, memory leak, service dropout, latency degradation, cascade failure, authentication attack)
 2. **Component**: Which system component is affected
 3. **Time Window**: When the anomaly occurred
 
@@ -187,6 +219,10 @@ The agent must investigate a log file to identify anomalies. An anomaly is chara
 | `bash`      | Execute a read-only bash command in the sandbox |
 | `submit`    | Submit the final answer                         |
 
+Each episode generates normal traffic from four services and injects one anomaly at a random position, with a random length. Medium and hard add one and two **decoys**: weaker, unrelated symptoms on other services. A cascade failure spreads through three services, and the answer is the one that failed first.
+
+The logs can also be [LogHub](https://github.com/logpai/loghub) data from HDFS, BGL, OpenStack or Apache (`data_source="loghub"`). Injected lines are written in the source's own format, and BGL's built-in alert labels are blanked. `python scripts/fetch_loghub.py` downloads the public samples; see [data/README.md](data/README.md).
+
 ### Allowed Bash Commands
 
 - `grep`, `egrep`, `fgrep` - Pattern matching
@@ -196,6 +232,9 @@ The agent must investigate a log file to identify anomalies. An anomaly is chara
 - `cat`, `less`, `more` - File display
 - `find`, `xargs` - File search
 - `date`, `echo`, `ls`, `pwd` - Utilities
+- `tr`, `tee`, `diff`, `comm`, `stat`, `file`, `printf` - Also available
+
+Pipes, `;`, `&&`, `||`, globs, `< log.txt`, `2>&1` and `2>/dev/null` work as in bash.
 
 ### Observation Space
 
@@ -218,6 +257,15 @@ Episodes are graded on four components:
 | Type Classification      | 0.25   | Correctly identify anomaly type           |
 | Window Precision         | 0.35   | IoU of predicted vs actual time window    |
 | Investigation Efficiency | 0.15   | Fewer steps = higher score                |
+
+On top of the weighted sum:
+
+- Efficiency counts in proportion to how correct the rest is, so a fast wrong answer earns nothing for speed.
+- A wrong type or a wrong component costs 0.1 each, and naming a decoy costs another 0.1.
+- An answer with the right type and component and a window score of at least 0.8 earns up to 0.2 extra for speed.
+- A component name earns partial credit only if it points to a single service. `service` or `service_a service_b` scores zero.
+
+**Two modes.** In `eval` mode (default), step rewards depend only on the command itself: novelty, repeats and errors. They never depend on the answer, because a reward that moves when the right service appears in the output tells the agent the answer. In `training` mode, step rewards also pay for evidence found in real log lines, and the answer is revealed after submission.
 
 Step rewards are shaped during `/step` and may include small negative penalties.
 The end-of-episode grader score used for evaluation is deterministic and normalized to `[0.0, 1.0]`.
@@ -242,6 +290,26 @@ Baseline results using `Qwen/Qwen3.5-9B:together` with ReAct prompting (6 episod
 | **Overall** | **0.53**         |
 
 _Scores above use episode-end grader score (normalized to `[0,1]`), not average step reward._
+
+_Recorded on environment v1.0 (commit `9c33423`), where the agent script could fall back to heuristics when the model's reply was unusable. v1.1 randomizes anomaly windows, tightens the grader and turns that fallback off by default, so rerun the model before comparing it with the table below._
+
+### Scripted Baselines
+
+What can be scored without a language model? 100 seeds per difficulty, environment v1.1:
+
+| Policy | Easy | Medium | Hard | Overall |
+| ------ | ---- | ------ | ---- | ------- |
+| `blind`: best guess, never opens the log | 0.19 | 0.03 | 0.19 | **0.14** |
+| `window_prior`: reads the first and last line, guesses the middle | 0.48 | 0.20 | 0.56 | **0.41** |
+| `reference`: fixed grep/awk playbook | 1.00 | 0.99 | 1.00 | **1.00** |
+
+`reference` is written with knowledge of the log templates. It shows that every task type can be solved from the log alone and that the answer key is right; it is a ceiling, not a competitor. A model is doing real work when it lands clearly above `window_prior`.
+
+```bash
+python baselines.py --json results/scripted_baselines.json   # no API key or GPU needed
+```
+
+Full results with standard deviations: [`results/scripted_baselines.json`](results/scripted_baselines.json).
 
 ### What the Scores Tell Us
 
@@ -268,7 +336,12 @@ python inference.py
 python inference.py --difficulty easy --episodes 1
 python inference.py --difficulty medium --episodes 3
 python inference.py --difficulty all --episodes 2  # default: 2 per difficulty
+
+# Save every episode with its settings, for a result others can check
+python inference.py --episodes 20 --json results/my_model.json --summary-to-stderr
 ```
+
+A failed LLM call ends the episode and is reported separately from the scores. By default nothing answers on the model's behalf; `--assist` turns the scripted fallbacks back on.
 
 ### Environment Variables
 
@@ -286,7 +359,7 @@ The script outputs structured logs compatible with hackathon evaluation:
 [START] task=easy_1 env=log-anomaly model=Qwen/Qwen3-4B
 [STEP] step=1 action=bash(grep ERROR log.txt) reward=0.00 done=false error=null
 [STEP] step=2 action=submit(error_spike,service_a) reward=0.75 done=true error=null
-[END] success=true steps=2 score=0.375 rewards=0.00,0.75
+[END] success=true steps=2 score=0.750 rewards=0.00,0.75
 ```
 
 ### Using a Local Environment
@@ -355,6 +428,8 @@ The environment supports progressive difficulty training:
 | Advanced    | 20+      | > 70%        | Hard       |
 
 Enable with `--curriculum` flag or use `CurriculumLogAnomalyEnv` directly.
+
+Each dataset row carries a `seed`, so all generations for one prompt investigate the same log and GRPO compares answers to the same question.
 
 ### vLLM Integration
 
@@ -426,6 +501,7 @@ After each episode, read `env.reward` (0.0-1.0) for the grading result.
 | `/reset`              | POST   | Start new episode      |
 | `/step`               | POST   | Execute action         |
 | `/state`              | GET    | Get current state      |
+| `/ws`                 | WS     | Isolated session, used by the Python client |
 | `/tasks`              | GET    | List available tasks   |
 | `/grade/{episode_id}` | GET    | Get episode grading    |
 | `/baseline`           | POST   | Run baseline inference |
@@ -453,8 +529,8 @@ After each episode, read `env.reward` (0.0-1.0) for the grading result.
     "command_output": "string",
     "stderr": "string",
     "exit_code": 0,
-    "steps_remaining": 15,
-    "total_steps": 15,
+    "steps_remaining": 20,
+    "total_steps": 20,
     "answer_submitted": false,
     "task_difficulty": "easy" | "medium" | "hard",
     "done": false,
@@ -475,29 +551,35 @@ pip install -e ".[dev]"
 pytest tests/ -v
 
 # With coverage
-pytest tests/ -v --cov=log_anomaly_env --cov-report=html
+pytest tests/ -v --cov=. --cov-report=html
 ```
 
 ### Project Structure
 
 ```
-log_anomaly_env/
-├── __init__.py           # Package exports
-├── models.py             # Data models
-├── client.py             # Client implementation
-├── log_utils.py          # Log parsing and injection
-├── grader.py             # Grading system
-├── inference.py          # Baseline inference script
+log-anomaly-openenv/
 ├── server/
-│   ├── __init__.py
-│   ├── log_anomaly_environment.py  # Main environment
-│   ├── app.py            # FastAPI server
-│   └── Dockerfile        # Container image
-├── tests/
-│   └── test_environment.py
+│   ├── sandbox.py                  # Parser, validator and Landlock runner
+│   ├── log_anomaly_environment.py  # Episodes, shaping rewards, reset/step/state
+│   ├── http_sessions.py            # curl-friendly HTTP episodes, /tasks, /grade, /baseline
+│   ├── registry.py                 # Finished results for /grade
+│   ├── custom_web_ui.py            # Investigation tab in the web UI
+│   └── app.py                      # FastAPI server
+├── log_utils.py          # Synthetic logs, anomaly and decoy injection
+├── loghub_parser.py      # HDFS, BGL, OpenStack and Apache formats
+├── grader.py             # Grading system
+├── baselines.py          # Scripted policies, no LLM needed
+├── inference.py          # Baseline inference script
+├── client.py             # WebSocket client
+├── models.py             # Data models
+├── config.py             # Every tunable in one place
+├── training_client.py    # TRL environment and curriculum
+├── train_grpo.py         # GRPO training script
+├── scripts/fetch_loghub.py
+├── tests/                # Sandbox, integrity, server, LogHub and agent tests
+├── results/              # Committed benchmark output
 ├── openenv.yaml          # OpenEnv config
-├── pyproject.toml        # Project config
-└── README.md
+└── Dockerfile
 ```
 
 ## Deployment
