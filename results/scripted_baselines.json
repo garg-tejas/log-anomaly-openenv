@@ -1,0 +1,71 @@
+{
+  "first_seed": 1000,
+  "reports": [
+    {
+      "policy": "blind",
+      "seeds": 100,
+      "difficulties": {
+        "easy": {
+          "mean": 0.194,
+          "std": 0.0,
+          "mean_steps": 1
+        },
+        "medium": {
+          "mean": 0.027,
+          "std": 0.068,
+          "mean_steps": 1
+        },
+        "hard": {
+          "mean": 0.194,
+          "std": 0.0,
+          "mean_steps": 1
+        }
+      },
+      "overall": 0.138
+    },
+    {
+      "policy": "window_prior",
+      "seeds": 100,
+      "difficulties": {
+        "easy": {
+          "mean": 0.482,
+          "std": 0.179,
+          "mean_steps": 3
+        },
+        "medium": {
+          "mean": 0.203,
+          "std": 0.239,
+          "mean_steps": 3
+        },
+        "hard": {
+          "mean": 0.56,
+          "std": 0.194,
+          "mean_steps": 3
+        }
+      },
+      "overall": 0.415
+    },
+    {
+      "policy": "reference",
+      "seeds": 100,
+      "difficulties": {
+        "easy": {
+          "mean": 1.0,
+          "std": 0.0,
+          "mean_steps": 7.0
+        },
+        "medium": {
+          "mean": 0.99,
+          "std": 0.1,
+          "mean_steps": 7.1
+        },
+        "hard": {
+          "mean": 1.0,
+          "std": 0.0,
+          "mean_steps": 7
+        }
+      },
+      "overall": 0.997
+    }
+  ]
+}

@@ -114,7 +114,7 @@ tasks:
   medium:
     difficulty: medium
     description: "Investigate logs to identify various anomaly types including memory leaks and latency issues."
-    anomaly_types: [error_spike, memory_leak, service_dropout, latency_degradation]
+    anomaly_types: [error_spike, memory_leak, service_dropout, latency_degradation, cascade_failure, auth_anomaly]
     num_lines: 1000
     expected_score_range: [0.4, 0.8]
 
@@ -125,7 +125,8 @@ tasks:
     num_lines: 2000
     expected_score_range: [0.3, 0.7]
 
-# Baseline scores (from our testing)
+# Baseline scores (from our testing, recorded on environment v1.0 with heuristic assists on;
+# see "Baseline Scores" in README.md)
 baseline_scores:
   model: "Qwen/Qwen3.5-9B:together"
   easy:
@@ -142,21 +143,35 @@ baseline_scores:
 config:
   max_steps: 20
   command_timeout: 10
-  output_truncation: 4000
+  output_truncation: 32000
   allowed_commands:
     - grep
     - egrep
+    - fgrep
     - awk
     - sed
     - cat
     - head
     - tail
+    - less
+    - more
     - sort
     - uniq
     - wc
     - cut
+    - tr
+    - tee
+    - diff
+    - comm
+    - xargs
     - find
     - ls
+    - stat
+    - file
+    - echo
+    - printf
+    - date
+    - pwd
 
 # =============================================================================
 # Training Configuration (TRL/GRPO Support)
@@ -213,7 +228,7 @@ training:
       parameters:
         anomaly_type:
           type: string
-          enum: [error_spike, memory_leak, latency_degradation, service_dropout, cascade_failure]
+          enum: [error_spike, memory_leak, latency_degradation, service_dropout, cascade_failure, auth_anomaly]
         component:
           type: string
         start_time:

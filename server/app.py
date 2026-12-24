@@ -26,7 +26,12 @@ if _parent_dir not in sys.path:
 from openenv.core.env_server import create_app
 from server.log_anomaly_environment import LogAnomalyEnvironment
 from server.custom_web_ui import build_log_anomaly_tab
+from server.http_sessions import install_routes
+from server.sandbox import landlock_abi
+from config import get_logger
 from models import LogAction, LogObservation
+
+logger = get_logger(__name__)
 
 
 # =============================================================================
@@ -72,6 +77,13 @@ app = create_app(
     max_concurrent_envs=MAX_CONCURRENT_ENVS,
     gradio_builder=build_log_anomaly_tab,
 )
+install_routes(app)
+
+if not landlock_abi():
+    logger.warning(
+        "Landlock is unavailable: the sandbox is relying on command validation alone. "
+        "Set LOG_ANOMALY_REQUIRE_LANDLOCK=1 to refuse to run commands instead."
+    )
 
 
 @app.get("/", include_in_schema=False, response_model=None)
