@@ -10,14 +10,14 @@ bash commands.
 """
 
 import os
+import random
 import re
-import subprocess
-import tempfile
-import uuid
 import shutil
 import sys
+import tempfile
+import uuid
+from collections import OrderedDict
 from typing import Any, Optional, Dict, List, Tuple
-from datetime import datetime
 
 # Add parent directory to path for imports
 _parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -60,8 +60,6 @@ from models import (
     LogObservation,
     LogState,
     InvestigationAction,
-    InvestigationObservation,
-    InvestigationState,
     DifficultyLevel,
     AnomalyType,
     SubmitAnswer,
@@ -72,6 +70,13 @@ from models import (
     LogSource,
 )
 from loghub_parser import LogHubFactory, LogHubSampler
+from server.registry import RESULTS
+from server.sandbox import SandboxResult, SandboxViolation, run_command
+
+
+def _strip_prefix(line: str) -> str:
+    """Remove the counter that ``grep -n`` or ``uniq -c`` puts before a log line."""
+    return re.sub(r"^(\d+[:-]|\s+\d+ )", "", line)
 
 
 class InvestigationEpisode:
@@ -81,19 +86,6 @@ class InvestigationEpisode:
     MAX_STEPS = MAX_STEPS
     OUTPUT_TRUNCATION = OUTPUT_TRUNCATION
     ALLOWED_COMMANDS = ALLOWED_COMMANDS
-
-    # Forbidden patterns (security)
-    FORBIDDEN_PATTERNS = [
-        r"rm\s+-",  # File deletion
-        r"mv\s+",  # File move
-        r"cp\s+",  # File copy
-        r">\s*/",  # Writing to system dirs
-        r"dd\s+",  # Direct I/O
-        r"mkfs",  # Filesystem creation
-        r":\(\)\{",  # Fork bomb
-        r"wget.*\|",  # Download and execute
-        r"curl.*\|",  # Download and execute
-    ]
 
     def __init__(
         self,
@@ -137,6 +129,7 @@ class InvestigationEpisode:
         self.episode_reward = 0.0
         self._potential_prev = 0.0
         self._seen_commands: set[str] = set()
+        self._raw_lines = {line.raw_line for line in log_content}
         self._evidence_state: Dict[str, float] = {
             "component_progress": 0.0,
             "type_progress": 0.0,
@@ -212,12 +205,13 @@ class InvestigationEpisode:
         else:
             return "subtle"
 
-    def step(self, action: LogAction) -> LogObservation:
+    def step(self, action: LogAction, timeout_s: Optional[float] = None) -> LogObservation:
         """
         Execute an action in the episode.
 
         Args:
             action: The action to execute (LogAction format)
+            timeout_s: Optional command timeout, capped at COMMAND_TIMEOUT
 
         Returns:
             Observation after the step
@@ -232,8 +226,10 @@ class InvestigationEpisode:
                 answer_submitted=True,
                 task_difficulty=self.difficulty.value,
                 done=True,
-                reward=self.episode_reward,  # Final reward already set
-                metadata={"status": "episode_complete"},
+                # The final reward was already paid out. Paying it again on every extra
+                # step would let an agent multiply its return by idling.
+                reward=0.0,
+                metadata={"status": "episode_complete", "episode_reward": self.episode_reward},
             )
 
         self.step_count += 1
@@ -262,7 +258,7 @@ class InvestigationEpisode:
         if action.action_type == "submit":
             return self._handle_submit(action)
         elif action.action_type == "bash":
-            return self._handle_bash(action.command or "")
+            return self._handle_bash(action.command or "", timeout_s)
         else:
             return LogObservation(
                 command_output=f"Unknown action type: {action.action_type}",
@@ -392,8 +388,6 @@ class InvestigationEpisode:
         cmd = command.strip()
 
         # Normalize 'cat file | head' patterns
-        import re
-
         cat_pipe_pattern = r"cat\s+(\S+)\s*\|\s*(head|tail|grep|awk|sed)(.*)$"
         match = re.match(cat_pipe_pattern, cmd)
         if match:
@@ -407,7 +401,7 @@ class InvestigationEpisode:
 
         return cmd
 
-    def _handle_bash(self, command: str) -> LogObservation:
+    def _handle_bash(self, command: str, timeout_s: Optional[float] = None) -> LogObservation:
         """Execute a bash command in the sandbox."""
         # Normalize command for duplicate detection
         normalized_cmd = self._normalize_command(command)
@@ -449,9 +443,13 @@ class InvestigationEpisode:
 
         # No penalty for first repeat - let grader handle efficiency scoring
 
-        # Validate command
-        is_valid, error_msg = self._validate_command(command)
-        if not is_valid:
+        # Validate and execute
+        try:
+            result = self._run_in_sandbox(
+                command, min(timeout_s or COMMAND_TIMEOUT, COMMAND_TIMEOUT)
+            )
+        except SandboxViolation as e:
+            error_msg = str(e)
             self.command_history.append(
                 {
                     "command": command,
@@ -482,9 +480,7 @@ class InvestigationEpisode:
                     "shaping": shaping,
                 },
             )
-
-        # Execute command
-        stdout, stderr = self._execute_command(command)
+        stdout, stderr = result.stdout, result.stderr
 
         self.command_history.append(
             {
@@ -508,7 +504,7 @@ class InvestigationEpisode:
         return LogObservation(
             command_output=stdout,
             stderr=stderr,
-            exit_code=0 if not stderr else 1,
+            exit_code=result.exit_code,
             steps_remaining=self.MAX_STEPS - self.step_count,
             total_steps=self.MAX_STEPS,
             answer_submitted=False,
@@ -517,105 +513,29 @@ class InvestigationEpisode:
             reward=step_reward,
             metadata={
                 "command": command,
-                "output_truncated": len(stdout) >= self.OUTPUT_TRUNCATION,
+                "output_truncated": result.total_chars > self.OUTPUT_TRUNCATION,
                 "command_history": self.command_history,  # Full history for prompt building
                 "shaping": shaping,
-                "evidence_state": self._evidence_state.copy(),
+                "landlock_abi": result.landlock_abi,
             },
         )
 
-    def _validate_command(self, command: str) -> Tuple[bool, str]:
-        """Validate a bash command for security."""
-        if not command or not command.strip():
-            return False, "Empty command"
-
-        # Check for forbidden patterns
-        for pattern in self.FORBIDDEN_PATTERNS:
-            if re.search(pattern, command):
-                return False, f"Forbidden pattern detected"
-
-        # Extract the base command
-        parts = command.strip().split()
-        if not parts:
-            return False, "Empty command"
-
-        base_cmd = parts[0]
-
-        # Check if base command is allowed
-        if base_cmd not in self.ALLOWED_COMMANDS:
-            return (
-                False,
-                f"Command not allowed: {base_cmd}. Use: {', '.join(self.ALLOWED_COMMANDS[:5])}...",
-            )
-
-        # If command contains pipes, validate each piped command
-        # But first, we need to handle pipes inside quoted strings (e.g., grep "ERROR|WARN")
-        if "|" in command:
-            # Use shlex to properly parse, respecting quotes
-            # We'll manually find unquoted pipes by tracking quote state
-            pipe_positions = []
-            in_single_quote = False
-            in_double_quote = False
-            for i, char in enumerate(command):
-                if char == "'" and not in_double_quote:
-                    in_single_quote = not in_single_quote
-                elif char == '"' and not in_single_quote:
-                    in_double_quote = not in_double_quote
-                elif char == "|" and not in_single_quote and not in_double_quote:
-                    pipe_positions.append(i)
-
-            # Only validate if there are actual (unquoted) pipes
-            if pipe_positions:
-                # Split command at unquoted pipe positions
-                parts = []
-                prev = 0
-                for pos in pipe_positions:
-                    parts.append(command[prev:pos].strip())
-                    prev = pos + 1
-                parts.append(command[prev:].strip())
-
-                # Validate each piped command
-                for part in parts:
-                    if part:
-                        part_cmd = part.split()[0] if part.split() else ""
-                        if part_cmd and part_cmd not in self.ALLOWED_COMMANDS:
-                            return False, f"Piped command not allowed: {part_cmd}"
-
-        return True, ""
-
-    def _execute_command(self, command: str) -> Tuple[str, str]:
-        """Execute a bash command in the sandbox."""
+    def _run_in_sandbox(self, command: str, timeout: float) -> SandboxResult:
+        """Run a command in the sandbox. Raises SandboxViolation if it is rejected."""
         try:
-            env = os.environ.copy()
-            env["PATH"] = "/usr/bin:/bin:/usr/local/bin"
-            env["HOME"] = self.sandbox_dir
-
-            result = subprocess.run(
+            result = run_command(
                 command,
-                shell=True,
                 cwd=self.sandbox_dir,
-                capture_output=True,
-                text=True,
-                timeout=COMMAND_TIMEOUT,
-                env=env,
+                timeout=timeout,
+                max_output=self.OUTPUT_TRUNCATION,
+                allowed=self.ALLOWED_COMMANDS,
             )
-
-            stdout = result.stdout
-            stderr = result.stderr
-
-            # Truncate output if too long
-            if len(stdout) > self.OUTPUT_TRUNCATION:
-                stdout = (
-                    stdout[: self.OUTPUT_TRUNCATION]
-                    + f"\n... [truncated, total {len(result.stdout)} chars]"
-                )
-
-            return stdout, stderr
-
-        except subprocess.TimeoutExpired:
-            return "", "Command timed out (10s limit)"
-        except Exception as e:
-            return "", f"Execution error: {str(e)}"
+        except OSError as e:
+            logger.error("Sandbox failed to start: %s", e)
+            return SandboxResult(stderr=f"Execution error: {e}", exit_code=125)
+        if result.total_chars > self.OUTPUT_TRUNCATION:
+            result.stdout += f"\n... [truncated, total {result.total_chars} chars]"
+        return result
 
     def _compute_intermediate_reward(
         self,
@@ -625,7 +545,14 @@ class InvestigationEpisode:
         is_valid: bool,
         is_blocked_repeat: bool = False,
     ) -> Tuple[float, Dict[str, Any]]:
-        """Compute potential-based shaping reward for bash steps."""
+        """
+        Compute the shaping reward for a bash step.
+
+        In TRAINING mode this includes evidence progress measured against the ground
+        truth. In EVAL mode it never does: a reward that moves when the output
+        mentions the right component is an answer oracle, and an agent could find
+        the culprit by running ``echo service_a``, ``echo service_b``, and so on.
+        """
         if not STEP_REWARD_ENABLED:
             return 0.0, {"enabled": False}
 
@@ -635,7 +562,9 @@ class InvestigationEpisode:
 
         # Compute potential from evidence and enforce monotonic progress.
         potential_before = self._potential_prev
-        evidence_update = self._compute_evidence_progress(stdout)
+        evidence_update = (
+            self._compute_evidence_progress(stdout) if self.mode == EnvironmentMode.TRAINING else {}
+        )
         for key, value in evidence_update.items():
             self._evidence_state[key] = max(self._evidence_state.get(key, 0.0), value)
 
@@ -677,7 +606,15 @@ class InvestigationEpisode:
         return step_reward, shaping
 
     def _compute_evidence_progress(self, stdout: str) -> Dict[str, float]:
-        """Estimate evidence progress against ground truth from command output."""
+        """
+        Estimate evidence progress against ground truth from command output.
+
+        Only complete lines of the original log count, so text the agent typed
+        itself (``echo``, ``printf``, ``awk 'BEGIN{print ...}'``) earns nothing.
+        """
+        stdout = "\n".join(
+            line for line in map(_strip_prefix, stdout.splitlines()) if line in self._raw_lines
+        )
         if not stdout:
             return {
                 "component_progress": 0.0,
@@ -801,7 +738,7 @@ class LogAnomalyEnvironment(Environment):
         self.loghub_sampler = LogHubSampler()
 
         # Episode storage with size limit
-        self.episodes: Dict[str, InvestigationEpisode] = {}
+        self.episodes: "OrderedDict[str, InvestigationEpisode]" = OrderedDict()
         self.MAX_EPISODES = 100
 
     def reset(
@@ -821,11 +758,6 @@ class LogAnomalyEnvironment(Environment):
         Returns:
             Initial observation
         """
-        import random
-
-        if seed is not None:
-            random.seed(seed)
-
         # Parse options from kwargs
         difficulty = kwargs.get("difficulty", "easy")
         task_id = kwargs.get("task_id")
@@ -840,21 +772,23 @@ class LogAnomalyEnvironment(Environment):
             difficulty_enum = DifficultyLevel.EASY
 
         try:
-            mode_enum = EnvironmentMode(mode.lower())
+            mode_enum = EnvironmentMode(str(mode).lower())
         except ValueError:
             mode_enum = EnvironmentMode.EVAL
 
         try:
-            data_source_enum = DataSource(data_source.lower())
+            data_source_enum = DataSource(str(data_source).lower())
         except ValueError:
             data_source_enum = DataSource.SYNTHETIC
 
         log_source_enum = None
         if log_source:
             try:
-                log_source_enum = LogSource(log_source.upper())
-            except ValueError:
-                logger.debug("Invalid log source '%s', ignoring", log_source)
+                log_source_enum = next(
+                    s for s in LogSource if s.value.lower() == str(log_source).lower()
+                )
+            except StopIteration:
+                logger.warning("Unknown log source '%s', using synthetic logs", log_source)
 
         # Generate episode
         log_content, ground_truth = self._generate_episode(
@@ -865,7 +799,8 @@ class LogAnomalyEnvironment(Environment):
             log_source=log_source_enum,
         )
 
-        # Create sandbox directory
+        # Create sandbox directory (dropping the previous episode's)
+        self._remove_sandbox()
         self._temp_dir = tempfile.mkdtemp(prefix="log_anomaly_")
         ep_id = episode_id or str(uuid.uuid4())
         ground_truth["episode_id"] = ep_id
@@ -886,7 +821,7 @@ class LogAnomalyEnvironment(Environment):
         self._state = LogState(
             episode_id=ep_id,
             step_count=0,
-            log_file_path=self.episode.log_filepath,
+            log_file_path="log.txt",  # relative: the host path is not the agent's business
             task_id=task_id,
             mode=mode_enum.value,
             data_source=data_source_enum.value,
@@ -895,9 +830,10 @@ class LogAnomalyEnvironment(Environment):
 
         # Store episode
         self.episodes[ep_id] = self.episode
+        self.episodes.move_to_end(ep_id)
+        RESULTS.start(ep_id)
         if len(self.episodes) > self.MAX_EPISODES:
-            oldest_id = min(self.episodes.keys())
-            self.episodes.pop(oldest_id, None)
+            self.episodes.popitem(last=False)
 
         return self.episode.reset()
 
@@ -910,95 +846,78 @@ class LogAnomalyEnvironment(Environment):
         log_source: Optional[LogSource] = None,
     ) -> Tuple[List[LogLine], Dict[str, Any]]:
         """Generate a new episode with injected anomaly and optional decoys."""
-        import random
-
-        if seed is not None:
-            random.seed(seed)
-            self.injector = AnomalyInjector(seed=seed)
-        else:
-            seed = random.randint(0, 1000000)
-            self.injector = AnomalyInjector(seed=seed)
+        if seed is None:
+            seed = random.SystemRandom().randint(0, 2**31 - 1)
+        # A private generator: the global one is shared by every concurrent session,
+        # so using it would make a seeded episode depend on what else is running.
+        rng = random.Random(seed)
+        self.injector = AnomalyInjector(seed=seed)
 
         config = self.task_generator.get_task_config(difficulty)
         difficulty_config = get_difficulty_config(difficulty)
         num_lines = difficulty_config.num_lines
         num_decoys = difficulty_config.num_decoys  # Get decoy count from config
 
-        # Try LogHub data if requested
+        logs: Optional[List[LogLine]] = None
+        parser = None
         if data_source == DataSource.LOGHUB and log_source:
-            logs, metadata = self._load_loghub_data(log_source, seed, num_lines)
-            if logs:
-                anomaly_types = config["allowed_anomaly_types"]
-                anomaly_type = random.choice(anomaly_types)
+            logs, parser = self._load_loghub_data(log_source, seed, num_lines)
+        from_loghub = bool(logs)
+        if not logs:
+            logs, _ = generate_synthetic_log(num_lines=num_lines, num_components=4, seed=seed)
 
-                # Use inject_with_decoys for hidden state challenge
-                modified_logs, ground_truth = self.injector.inject_with_decoys(
-                    logs=logs,
-                    primary_anomaly=anomaly_type,
-                    num_decoys=num_decoys,
-                    intensity=config["intensity"],
-                    seed=seed + 1 if seed else None,
-                )
-                ground_truth.update(
-                    {
-                        "seed": seed,
-                        "difficulty": difficulty.value,
-                        "task_id": task_id or f"{difficulty.value}_{seed}",
-                        "data_source": "loghub",
-                        "log_source": log_source.value if log_source else None,
-                    }
-                )
-                return modified_logs, ground_truth
+        anomaly_type = rng.choice(config["allowed_anomaly_types"])
 
-        # Default: generate synthetic logs
-        logs, metadata = generate_synthetic_log(
-            num_lines=num_lines,
-            num_components=4,
-            seed=seed,
-        )
+        def inject(kind: AnomalyType) -> Tuple[List[LogLine], Dict[str, Any]]:
+            return self.injector.inject_with_decoys(
+                logs=logs,
+                primary_anomaly=kind,
+                num_decoys=num_decoys,
+                intensity=config["intensity"],
+                seed=seed + 1,
+            )
 
-        anomaly_types = config["allowed_anomaly_types"]
-        anomaly_type = random.choice(anomaly_types)
+        try:
+            modified_logs, ground_truth = inject(anomaly_type)
+        except ValueError as e:
+            # A short LogHub sample may not have a component busy enough to drop.
+            logger.debug("Cannot inject %s: %s", anomaly_type, e)
+            modified_logs, ground_truth = inject(AnomalyType.ERROR_SPIKE)
 
-        # Use inject_with_decoys for hidden state challenge
-        modified_logs, ground_truth = self.injector.inject_with_decoys(
-            logs=logs,
-            primary_anomaly=anomaly_type,
-            num_decoys=num_decoys,
-            intensity=config["intensity"],
-            seed=seed + 1 if seed else None,
-        )
+        if from_loghub and parser is not None:
+            # Injected lines must look native, or their format alone gives them away.
+            original = {id(line) for line in logs}
+            for line in modified_logs:
+                if id(line) not in original:
+                    line.raw_line = parser.render(line)
 
         ground_truth.update(
             {
                 "seed": seed,
                 "difficulty": difficulty.value,
                 "task_id": task_id or f"{difficulty.value}_{seed}",
-                "num_lines": num_lines,
-                "data_source": "synthetic",
+                "num_lines": len(modified_logs),
+                "components": sorted({line.component for line in modified_logs}),
+                "data_source": "loghub" if from_loghub else "synthetic",
+                "log_source": log_source.value if from_loghub and log_source else None,
             }
         )
-
         return modified_logs, ground_truth
 
     def _load_loghub_data(
         self, log_source: LogSource, seed: Optional[int], max_lines: int
     ) -> Tuple[Optional[List[LogLine]], Optional[Any]]:
-        """Load LogHub data for the specified source."""
-        sample_file = os.path.join(
-            os.path.dirname(os.path.dirname(__file__)),
-            "data",
-            f"{log_source.value.lower()}_sample.log",
-        )
-
-        if os.path.exists(sample_file):
-            try:
+        """Load LogHub data: the downloaded dataset if present, else the bundled sample."""
+        data_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
+        name = log_source.value.lower()
+        for path in (
+            os.path.join(data_dir, "loghub", f"{name}_2k.log"),
+            os.path.join(data_dir, f"{name}_sample.log"),
+        ):
+            if os.path.exists(path):
                 parser = LogHubFactory.get_parser(log_source.value, seed=seed)
-                logs, metadata = parser.parse_file(sample_file, max_lines=max_lines)
-                return logs, metadata
-            except Exception as e:
-                logger.debug("Failed to parse LogHub file %s: %s", sample_file, e)
-
+                logs, _ = parser.parse_file(path, max_lines=max_lines)
+                return logs, parser
         return None, None
 
     def step(
@@ -1012,7 +931,7 @@ class LogAnomalyEnvironment(Environment):
 
         Args:
             action: Action to execute (LogAction)
-            timeout_s: Optional timeout (unused)
+            timeout_s: Optional command timeout, capped at COMMAND_TIMEOUT
             **kwargs: Additional arguments
 
         Returns:
@@ -1027,7 +946,9 @@ class LogAnomalyEnvironment(Environment):
             action = action.to_log_action()
 
         # Execute step
-        observation = self.episode.step(action)
+        observation = self.episode.step(action, timeout_s)
+        if observation.done:
+            RESULTS.finish(self.episode.episode_id, self.episode.get_result(), self.episode.mode)
 
         # Update state
         self._state.step_count = self.episode.step_count
@@ -1062,6 +983,11 @@ class LogAnomalyEnvironment(Environment):
 
     def close(self) -> None:
         """Clean up resources."""
-        if self._temp_dir and os.path.exists(self._temp_dir):
-            shutil.rmtree(self._temp_dir, ignore_errors=True)
+        self._remove_sandbox()
         self.episode = None
+
+    def _remove_sandbox(self) -> None:
+        """Delete the current episode's directory."""
+        if self._temp_dir:
+            shutil.rmtree(self._temp_dir, ignore_errors=True)
+            self._temp_dir = None

@@ -7,8 +7,9 @@ scattered throughout the codebase.
 
 import logging
 import os
+import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import List, Optional, Tuple
 
 from models import AnomalyType, DifficultyLevel
@@ -46,6 +47,10 @@ TIMESTAMP_FORMATS = [
     "%Y-%m-%d %H:%M:%S",  # Space-separated without microseconds
     "%Y-%m-%d-%H.%M.%S.%f",  # BGL format with microseconds
     "%Y-%m-%d-%H.%M.%S",  # BGL format without microseconds
+    "%y%m%d %H%M%S",  # HDFS
+    "%d/%b/%Y:%H:%M:%S %z",  # Apache access log
+    "%d/%b/%Y:%H:%M:%S",
+    "%a %b %d %H:%M:%S %Y",  # Apache error log
 ]
 
 
@@ -65,15 +70,27 @@ def parse_timestamp(ts: str) -> Optional[datetime]:
         return None
 
     # Clean up the timestamp
-    clean_ts = ts.replace("Z", "+00:00").split("+")[0].strip()
+    clean_ts = ts.strip().strip("[]")
+    clean_ts = re.sub(r"Z$", "+00:00", clean_ts)
 
+    parsed = None
+    try:
+        # fromisoformat also takes bare dates; those are not a usable point in time
+        parsed = datetime.fromisoformat(clean_ts) if ":" in clean_ts else None
+    except ValueError:
+        pass
     for fmt in TIMESTAMP_FORMATS:
+        if parsed is not None:
+            break
         try:
-            return datetime.strptime(clean_ts, fmt)
+            parsed = datetime.strptime(clean_ts, fmt)
         except ValueError:
             continue
 
-    return None
+    if parsed is not None and parsed.tzinfo is not None:
+        # Compare everything as naive UTC
+        parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+    return parsed
 
 
 def parse_timestamp_strict(ts: str) -> datetime:
@@ -192,6 +209,8 @@ DIFFICULTY_CONFIGS = {
             AnomalyType.MEMORY_LEAK,
             AnomalyType.SERVICE_DROPOUT,
             AnomalyType.LATENCY_DEGRADATION,
+            AnomalyType.CASCADE_FAILURE,
+            AnomalyType.AUTH_ANOMALY,
         ),
         num_decoys=1,  # 1 decoy for medium mode
     ),
@@ -239,7 +258,7 @@ MAX_COMMAND_HISTORY = 25
 
 
 # =============================================================================
-# Allowed Commands (Security)
+# Allowed Commands (Security): option and path rules live in server/sandbox.py
 # =============================================================================
 
 ALLOWED_COMMANDS = [
@@ -269,4 +288,5 @@ ALLOWED_COMMANDS = [
     "echo",
     "printf",
     "date",
+    "pwd",
 ]

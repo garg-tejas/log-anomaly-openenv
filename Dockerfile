@@ -12,6 +12,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     gawk \
     sed \
     coreutils \
+    diffutils \
+    file \
+    findutils \
     procps \
     curl \
     && rm -rf /var/lib/apt/lists/*
