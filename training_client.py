@@ -25,7 +25,6 @@ from __future__ import annotations
 import os
 import sys
 from collections import deque
-from dataclasses import dataclass, field
 from typing import Any, Deque, Dict, List, Optional
 
 # Add parent directory to path for imports
@@ -33,8 +32,8 @@ _parent_dir = os.path.dirname(os.path.abspath(__file__))
 if _parent_dir not in sys.path:
     sys.path.insert(0, _parent_dir)
 
-from models import LogAction, LogObservation, DifficultyLevel, AnomalyType
-from config import MAX_STEPS, get_logger
+from models import LogAction, LogObservation, AnomalyType
+from config import get_logger
 
 logger = get_logger(__name__)
 
@@ -150,7 +149,7 @@ class LogAnomalyTrainingEnv:
         self._last_observation = result
 
         # Check if episode ended (ran out of steps without submitting)
-        if result.steps_remaining <= 0 and not result.answer_submitted:
+        if result.done:
             self.done = True
             self.reward = 0.0  # No submission = no reward
             return (
@@ -184,6 +183,7 @@ class LogAnomalyTrainingEnv:
                 - "latency_degradation": Response time degradation
                 - "service_dropout": Service becoming unavailable
                 - "cascade_failure": Failure propagating across components
+                - "auth_anomaly": Repeated failed logins
             component: The affected component name (e.g., "service_a", "database")
             start_time: When the anomaly started (ISO format: "2026-03-27T14:55:00")
             end_time: When the anomaly ended (ISO format: "2026-03-27T14:57:00")
@@ -235,7 +235,8 @@ class LogAnomalyTrainingEnv:
         """Format the initial observation for the model."""
         difficulty_hints = {
             "easy": "Look for ERROR patterns - this is a clear error_spike anomaly.",
-            "medium": "Could be error_spike, memory_leak, latency_degradation, or service_dropout.",
+            "medium": "Could be error_spike, memory_leak, latency_degradation, service_dropout, "
+            "cascade_failure, or auth_anomaly.",
             "hard": "This is a cascade_failure - find the root cause and propagation chain.",
         }
 
@@ -271,8 +272,8 @@ BEGIN INVESTIGATION"""
         ground_truth = metadata.get("ground_truth", {})
 
         feedback_parts = [
-            f"SUBMISSION RESULT",
-            f"================",
+            "SUBMISSION RESULT",
+            "================",
             f"Reward: {reward:.4f}",
             "",
         ]

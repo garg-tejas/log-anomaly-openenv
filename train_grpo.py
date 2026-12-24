@@ -43,7 +43,7 @@ import argparse
 import logging
 import os
 import sys
-from typing import List, Optional
+from typing import List
 
 # Add parent directory to path
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -184,6 +184,7 @@ def create_dataset(num_samples: int, difficulty: str):
             {
                 "prompt": prompts,
                 "difficulty": ["auto"] * num_samples,  # Will be selected by curriculum
+                "seed": list(range(num_samples)),
             }
         )
 
@@ -201,6 +202,7 @@ def create_dataset(num_samples: int, difficulty: str):
         data = {
             "prompt": prompts,
             "difficulty": [difficulty] * num_samples,
+            "seed": list(range(num_samples)),  # same log for every generation of a prompt
         }
 
     return Dataset.from_dict(data)
@@ -267,11 +269,13 @@ def main():
 
     # Create dataset
     logger.info("Creating training dataset...")
-    dataset = create_dataset(args.num_samples, args.difficulty)
+    # A dataset difficulty column overrides the environment's own choice, so
+    # curriculum mode needs the "auto" dataset or the curriculum never advances.
+    use_curriculum = args.curriculum or args.difficulty == "curriculum"
+    dataset = create_dataset(args.num_samples, "curriculum" if use_curriculum else args.difficulty)
     logger.info(f"Dataset size: {len(dataset)} samples")
 
     # Create environment factory
-    use_curriculum = args.curriculum or args.difficulty == "curriculum"
     env_factory = create_environment_factory(use_curriculum)
     logger.info(f"Environment factory: {env_factory.__name__}")
 

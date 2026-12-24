@@ -73,10 +73,13 @@ SYSTEM_PROMPT_MEDIUM = (
     + """
 
 DIFFICULTY: MEDIUM
-- The anomaly could be: error_spike, memory_leak, latency_degradation, or service_dropout
+- The anomaly could be: error_spike, memory_leak, latency_degradation, service_dropout,
+  cascade_failure, or auth_anomaly
 - memory_leak: Look for increasing heap/memory usage over time
 - latency_degradation: Look for increasing response times or timeout patterns
-- service_dropout: Look for service unavailability or connection refused patterns
+- service_dropout: Look for a component that stops logging for a while (a gap, not an error)
+- cascade_failure: Look for failures spreading from one component to the next
+- auth_anomaly: Look for repeated failed logins from one source
 - error_spike: Look for sudden bursts of ERROR messages"""
 )
 
@@ -116,7 +119,9 @@ The anomaly could be one of:
 - error_spike: Sudden burst of errors
 - memory_leak: Gradual memory increase (look for heap/MB patterns)
 - latency_degradation: Increasing response times (look for ms/latency patterns)
-- service_dropout: Service unavailability (look for unavailable/connection refused)
+- service_dropout: A component goes silent (look for a gap in its lines, not for errors)
+- cascade_failure: Failures spreading between components (look for dependency/circuit breaker)
+- auth_anomaly: Repeated failed logins (look for AUTH lines)
 
 INVESTIGATION STEPS:
 1. bash("head -30 log.txt") - Understand the log format
@@ -222,11 +227,11 @@ Use bash commands like grep, awk, head to investigate. Submit when ready.""",
     ],
     "medium": [
         USER_PROMPT_MEDIUM,
-        """Investigate log.txt for anomalies. It could be error_spike, memory_leak, 
-latency_degradation, or service_dropout. Use grep patterns to identify the type,
+        """Investigate log.txt for anomalies. It could be error_spike, memory_leak,
+latency_degradation, service_dropout, cascade_failure, or auth_anomaly. Use grep patterns to identify the type,
 then find the affected component and time window.""",
         """System anomaly detected in log.txt. Your task:
-1. Determine the anomaly type (error/memory/latency/dropout)
+1. Determine the anomaly type (error/memory/latency/dropout/cascade/auth)
 2. Find the affected component
 3. Extract the time window
 4. Submit a complete diagnosis""",
@@ -294,7 +299,9 @@ def create_training_dataset_dict(
         include_system: Whether to include system messages
 
     Returns:
-        Dict with "prompt" and "difficulty" keys
+        Dict with "prompt", "difficulty" and "seed" keys. TRL passes the extra columns
+        to ``reset()``, so all generations for one prompt investigate the same log and
+        GRPO compares answers to the same question.
     """
     prompts = []
     difficulties = []
@@ -307,6 +314,7 @@ def create_training_dataset_dict(
     return {
         "prompt": prompts,
         "difficulty": difficulties,
+        "seed": list(range(len(prompts))),
     }
 
 

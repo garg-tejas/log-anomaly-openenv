@@ -22,6 +22,7 @@ STDOUT FORMAT
 Usage:
     uv run python inference.py --mode batch --difficulty all --episodes 2
     uv run python inference.py --mode single --difficulty easy --url http://localhost:8000
+    uv run python inference.py --episodes 20 --json results/my_model.json
 """
 
 import asyncio
@@ -31,7 +32,8 @@ import re
 import sys
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from statistics import mean
+from typing import Any, Dict, List, Optional
 
 from openai import OpenAI
 from dotenv import load_dotenv
@@ -110,6 +112,10 @@ def log_end(success: bool, steps: int, score: float, rewards: List[float]) -> No
 # =============================================================================
 
 
+class LLMError(RuntimeError):
+    """The model could not be reached, so the episode has no meaningful score."""
+
+
 @dataclass
 class ReactAgent:
     """ReAct-style agent for log anomaly investigation."""
@@ -118,6 +124,7 @@ class ReactAgent:
     max_steps: int = MAX_STEPS
     base_url: str = API_BASE_URL
     temperature: float = BASELINE_TEMPERATURE
+    assist: bool = False  # let scripted heuristics fill in for the model
     _client: OpenAI = field(init=False)
     _api_model: str = field(init=False)
 
@@ -128,9 +135,9 @@ class ReactAgent:
             api_key=API_KEY,
             timeout=120.0,
         )
-        # For HuggingFace router, append provider suffix
-        if "huggingface" in self.base_url.lower():
-            self._api_model = f"{self.model}:novita" if ":novita" not in self.model else self.model
+        # The HuggingFace router needs a provider; respect one given as "model:provider"
+        if "huggingface" in self.base_url.lower() and ":" not in self.model:
+            self._api_model = f"{self.model}:novita"
         else:
             self._api_model = self.model
 
@@ -157,9 +164,11 @@ class ReactAgent:
                 seed=BASELINE_SEED,
             )
             content = completion.choices[0].message.content
-            return content if content else "Error: No response"
         except Exception as e:
-            return f"Error: {e}"
+            # A failed call must not be papered over: with scripted fallbacks an
+            # episode can score well without the model ever having answered.
+            raise LLMError(f"LLM call failed: {e}") from e
+        return content or ""
 
     def _get_system_prompt(self, difficulty: str = "easy") -> str:
         """Get system prompt based on difficulty."""
@@ -170,8 +179,14 @@ class ReactAgent:
             anomaly_hint = "ANOMALY TYPE: cascade_failure (ONLY valid type for hard)"
             search_hint = "Look for: cascade, dependency, circuit breaker"
         else:
-            anomaly_hint = "TYPES: error_spike, memory_leak, latency_degradation, service_dropout"
-            search_hint = "Look for: ERROR, memory/heap, latency/timeout, unavailable"
+            anomaly_hint = (
+                "TYPES: error_spike, memory_leak, latency_degradation, service_dropout, "
+                "cascade_failure, auth_anomaly"
+            )
+            search_hint = (
+                "Look for: ERROR bursts, heap growth, rising latency, failed logins, failures "
+                "spreading between services, or a service that goes silent (service_dropout)"
+            )
 
         return f"""You are a DevOps engineer investigating log.txt for anomalies.
 
@@ -192,7 +207,8 @@ RULES:
 1. Output exactly ONE code block per response
 2. No text before or after the code block
 3. Timestamps MUST be from grep output (format: 2026-03-27T14:55:00)
-4. Investigate at least 3 commands before submitting"""
+4. Investigate at least 3 commands before submitting
+5. The sandbox is read-only: pipes, ; and && work, but not $(...), loops or writing files"""
 
     def _build_prompt(
         self,
@@ -264,8 +280,10 @@ RULES:
                 if command:
                     return LogAction(action_type="bash", command=command)
 
-        # Fallback
-        return self._get_fallback(command_history)
+        if self.assist:
+            return self._get_fallback(command_history)
+        # An empty command costs a step and tells the model what went wrong
+        return LogAction(action_type="bash", command="")
 
     def _extract_json(self, text: str) -> Optional[Dict[str, Any]]:
         """Extract JSON from text."""
@@ -364,18 +382,19 @@ async def run_episode(
     difficulty: str,
     episode_num: int,
     model_name: str,
-) -> Tuple[float, int, List[float]]:
+) -> Dict[str, Any]:
     """
     Run a single episode with structured logging.
 
     Returns:
-        Tuple of (final_score, steps_taken, rewards_list)
+        Dict with task, score, steps, rewards and whether the LLM call failed
     """
     rewards: List[float] = []
     steps_taken = 0
     command_history: List[Dict[str, Any]] = []
     score = 0.0
     success = False
+    failed = False
 
     # Log start
     log_start(task=task_name, env=BENCHMARK, model=model_name)
@@ -394,7 +413,7 @@ async def run_episode(
             is_last = step == agent.max_steps
 
             # Get action (LLM call is sync as required by hackathon)
-            if is_last and not obs.answer_submitted:
+            if is_last and agent.assist:
                 action = _guess_submit(command_history, difficulty)
             else:
                 thought = agent.think(
@@ -407,7 +426,11 @@ async def run_episode(
                 action = agent.parse_action(thought, command_history)
 
                 # Enforce minimum investigation
-                if action.action_type == "submit" and step < MIN_STEPS_BEFORE_SUBMIT:
+                if (
+                    agent.assist
+                    and action.action_type == "submit"
+                    and step < MIN_STEPS_BEFORE_SUBMIT
+                ):
                     fallback_cmds = [
                         "grep ERROR log.txt | awk '{print $3}' | sort | uniq -c | sort -rn",
                         "grep ERROR log.txt | head -10",
@@ -440,11 +463,8 @@ async def run_episode(
                     }
                 )
 
-            step_error = None
-            if isinstance(getattr(obs, "metadata", None), dict):
-                raw_error = obs.metadata.get("last_action_error") or obs.metadata.get("error")
-                if raw_error:
-                    step_error = str(raw_error).replace("\n", " ").replace("\r", "")
+            # OpenEnv drops observation metadata on the wire; stderr carries the error
+            step_error = " ".join(obs.stderr.split())[:200] or None
 
             # Log step
             log_step(
@@ -459,7 +479,7 @@ async def run_episode(
                 break
 
         # Episode score is terminal-only to preserve 0..1 benchmark semantics.
-        score = rewards[-1] if rewards else 0.0
+        score = rewards[-1] if rewards and done else 0.0
         score = min(max(score, 0.0), 1.0)
         success = score >= SUCCESS_SCORE_THRESHOLD
 
@@ -469,13 +489,23 @@ async def run_episode(
         success = False
         if not rewards:
             rewards = [0.0]
-        log_step(step=steps_taken + 1, action="error", reward=0.0, done=True, error=str(e))
+        failed = isinstance(e, LLMError)
+        error = " ".join(str(e).split())
+        log_step(step=steps_taken + 1, action="error", reward=0.0, done=True, error=error)
 
     finally:
         # Always log end
         log_end(success=success, steps=steps_taken, score=score, rewards=rewards)
 
-    return score, steps_taken, rewards
+    return {
+        "task": task_name,
+        "difficulty": difficulty,
+        "seed": BASELINE_SEED + episode_num,
+        "score": round(score, 4),
+        "steps": steps_taken,
+        "rewards": rewards,
+        "llm_failed": failed,
+    }
 
 
 async def main() -> None:
@@ -517,6 +547,13 @@ async def main() -> None:
         action="store_true",
         help="Print aggregate baseline summary to stderr (stdout remains structured logs only).",
     )
+    parser.add_argument(
+        "--assist",
+        action="store_true",
+        help="Let scripted heuristics replace unparseable replies and submit on the last step. "
+        "Off by default so that scores belong to the model alone.",
+    )
+    parser.add_argument("--json", help="Write per-episode results and settings to this file")
 
     args = parser.parse_args()
     model = args.model or MODEL_NAME
@@ -528,7 +565,7 @@ async def main() -> None:
         env = LogAnomalyEnvClient(base_url=args.url)
 
     # Create agent
-    agent = ReactAgent(model=model, max_steps=MAX_STEPS, base_url=API_BASE_URL)
+    agent = ReactAgent(model=model, max_steps=MAX_STEPS, base_url=API_BASE_URL, assist=args.assist)
 
     # Determine task list
     if args.mode == "single":
@@ -544,33 +581,56 @@ async def main() -> None:
         episodes_per_difficulty = max(args.episodes, 1)
 
     # Run episodes
-    all_scores: List[float] = []
+    results: List[Dict[str, Any]] = []
 
     try:
         async with env:
             for difficulty in difficulties:
                 for ep_num in range(episodes_per_difficulty):
                     task_name = f"{difficulty}_{ep_num + 1}"
-                    score, steps, rewards = await run_episode(
-                        env=env,
-                        agent=agent,
-                        task_name=task_name,
-                        difficulty=difficulty,
-                        episode_num=ep_num,
-                        model_name=model,
+                    results.append(
+                        await run_episode(
+                            env=env,
+                            agent=agent,
+                            task_name=task_name,
+                            difficulty=difficulty,
+                            episode_num=ep_num,
+                            model_name=model,
+                        )
                     )
-                    all_scores.append(score)
     except Exception as e:
         print(f"Environment error: {e}", file=sys.stderr, flush=True)
 
     # Optional aggregate summary (stderr only, keeps stdout parser-safe)
-    if all_scores and args.summary_to_stderr:
-        mean_score = sum(all_scores) / len(all_scores)
-        print(
-            f"Baseline summary: episodes={len(all_scores)} mean_score={mean_score:.3f}",
-            file=sys.stderr,
-            flush=True,
-        )
+    summary = summarize(results)
+    if results and args.summary_to_stderr:
+        print(f"Baseline summary: {json.dumps(summary)}", file=sys.stderr, flush=True)
+    if args.json:
+        report = {
+            "model": model,
+            "api_model": agent._api_model,
+            "assist": args.assist,
+            "temperature": agent.temperature,
+            "summary": summary,
+            "episodes": results,
+        }
+        with open(args.json, "w", encoding="utf-8") as f:
+            json.dump(report, f, indent=2)
+            f.write("\n")
+
+
+def summarize(results: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Mean score per difficulty. Episodes where the LLM call failed are left out."""
+    scored = [r for r in results if not r["llm_failed"]]
+    by_difficulty: Dict[str, List[float]] = {}
+    for r in scored:
+        by_difficulty.setdefault(r["difficulty"], []).append(r["score"])
+    return {
+        "episodes": len(scored),
+        "llm_failures": len(results) - len(scored),
+        "mean_score": round(mean(r["score"] for r in scored), 3) if scored else None,
+        "by_difficulty": {k: round(mean(v), 3) for k, v in by_difficulty.items()},
+    }
 
 
 if __name__ == "__main__":

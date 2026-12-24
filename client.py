@@ -279,29 +279,7 @@ class LocalEnvWrapper:
 
     async def step(self, action: LogAction, **kwargs: Any) -> StepResult[LogObservation]:
         """Execute action in local environment."""
-        # Convert LogAction to InvestigationAction for local env
-        from models import InvestigationAction, BashCommand, SubmitAnswer, AnomalyType
-
-        if action.action_type == "bash":
-            inv_action = InvestigationAction(
-                action_type="bash",
-                bash_command=BashCommand(command=action.command or ""),
-            )
-        elif action.action_type == "submit":
-            inv_action = InvestigationAction(
-                action_type="submit",
-                answer=SubmitAnswer(
-                    anomaly_type=AnomalyType(action.anomaly_type or "error_spike"),
-                    component=action.component or "unknown",
-                    start_time=action.start_time or "",
-                    end_time=action.end_time or "",
-                    confidence=action.confidence,
-                ),
-            )
-        else:
-            inv_action = InvestigationAction(action_type=action.action_type)
-
-        result = self._env.step(inv_action)
+        result = self._env.step(action)
         return self._convert_result(result)
 
     async def state(self) -> LogState:
@@ -320,7 +298,7 @@ class LocalEnvWrapper:
 
     async def close(self) -> None:
         """Close the local environment."""
-        pass  # Local env doesn't need explicit close
+        self._env.close()
 
     async def __aenter__(self) -> "LocalEnvWrapper":
         """Enter async context manager."""
