@@ -10,21 +10,24 @@ import re
 import os
 import sys
 import random
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import List, Dict, Tuple, Optional, Any, NamedTuple
-from dataclasses import dataclass
 
 # Support both package and direct execution modes
 if __package__:
-    from .models import AnomalyType, DifficultyLevel, LogLine
+    from .models import DifficultyLevel, LogLine
     from .config import get_logger
 else:
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    from models import AnomalyType, DifficultyLevel, LogLine
+    from models import DifficultyLevel, LogLine
     from config import get_logger
 
 # Set up logging for this module
 logger = get_logger(__name__)
+
+
+# Real LogHub files go here; scripts/fetch_loghub.py downloads and checksums them.
+DEFAULT_LOGHUB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "loghub")
 
 
 class LogHubMetadata(NamedTuple):
@@ -39,356 +42,62 @@ class LogHubMetadata(NamedTuple):
     labels: Optional[Dict[int, str]] = None  # line_index -> label
 
 
-class HDFSLogParser:
+class LogHubParser:
     """
-    Parser for HDFS (Hadoop Distributed File System) logs.
+    Shared behaviour for one LogHub format.
 
-    HDFS log format (LogHub HDFS_v1):
-    081109 203615 148 INFO dfs.DataNode$PacketResponder: PacketResponder 1 for block blk_38865049064139660 terminating
-
-    Format: <YYMMDD> <HHMMSS> <Pid> <Level> <Source>: <Content>
+    Subclasses translate between a raw line and a normalized LogLine in both
+    directions. ``render`` matters as much as parsing: injected anomalies are
+    written in the source's own format so they do not stand out by shape.
     """
 
-    # HDFS log pattern - matches LogHub HDFS_v1 format
-    # Example: 081109 203615 148 INFO dfs.DataNode$PacketResponder: PacketResponder 1...
-    PATTERN = re.compile(
-        r"^(?P<date>\d{6})\s+"  # YYMMDD (e.g., 081109)
-        r"(?P<time>\d{6})\s+"  # HHMMSS (e.g., 203615)
-        r"(?P<pid>\d+)\s+"  # PID (e.g., 148)
-        r"(?P<level>[\w]+)\s+"  # Level (e.g., INFO, WARN)
-        r"(?P<source>[\w\.\$]+):\s*"  # Source with $ for inner classes (e.g., dfs.DataNode$PacketResponder)
-        r"(?P<content>.*)$"  # Content/message
-    )
-
-    # Block-related components
-    BLOCK_COMPONENTS = [
-        "BlockManager",
-        "DataNode",
-        "NameNode",
-        "FSNamesystem",
-        "Replication",
-        "Heartbeat",
-        "BlockReport",
-        "BlockPool",
-    ]
+    SOURCE = ""
 
     def __init__(self, seed: Optional[int] = None):
         self.rng = random.Random(seed)
-        self.base_year = 2009  # HDFS_v1 is from 2009
+        self._last_timestamp = datetime(2000, 1, 1).isoformat()
 
     def parse_line(self, line: str, line_number: int = 0) -> Optional[LogLine]:
-        """Parse a single HDFS log line."""
+        """Parse one raw line. Returns None for blank lines and comments."""
         line = line.strip()
-        if not line:
+        if not line or line.startswith("##"):
             return None
+        parsed = self._parse(line) or self._parse_fallback(line)
+        self._last_timestamp = parsed.timestamp
+        return parsed
 
-        match = self.PATTERN.match(line)
-        if match:
-            # Parse YYMMDD format (e.g., 081109 -> 2008-11-09)
-            date_str = match.group("date")
-            year = int(date_str[0:2])
-            month = date_str[2:4]
-            day = date_str[4:6]
-            # Assume 20xx for years < 50, 19xx otherwise
-            full_year = 2000 + year if year < 50 else 1900 + year
+    def _parse(self, line: str) -> Optional[LogLine]:
+        raise NotImplementedError
 
-            # Parse HHMMSS format (e.g., 203615 -> 20:36:15)
-            time_str = match.group("time")
-            hour = time_str[0:2]
-            minute = time_str[2:4]
-            second = time_str[4:6]
+    def render(self, line: LogLine) -> str:
+        """Format a normalized line the way this source writes it."""
+        raise NotImplementedError
 
-            timestamp = f"{full_year}-{month}-{day}T{hour}:{minute}:{second}"
-
-            return LogLine(
-                timestamp=timestamp,
-                severity=self._normalize_severity(match.group("level")),
-                component=match.group("source"),
-                message=match.group("content"),
-                raw_line=line,
-            )
-
-        # Fallback for unparseable lines
-        return self._parse_fallback(line)
-
-    def _normalize_severity(self, level: str) -> str:
-        """Normalize HDFS log levels to standard levels."""
-        level_upper = level.upper()
-        if level_upper in ("FATAL", "ERROR"):
+    @staticmethod
+    def _normalize_severity(level: str) -> str:
+        """Map a source-specific level to DEBUG, INFO, WARN or ERROR."""
+        level = level.upper()
+        if level in ("ERROR", "ERR", "FATAL", "SEVERE", "CRITICAL", "CRIT", "ALERT", "EMERG"):
             return "ERROR"
-        elif level_upper == "WARN":
+        if level in ("WARN", "WARNING"):
             return "WARN"
-        elif level_upper in ("INFO", "DEBUG", "TRACE"):
-            return "INFO"
-        return "INFO"
-
-    def _parse_fallback(self, line: str) -> Optional[LogLine]:
-        """Fallback parser for non-standard HDFS lines."""
-        severity = "INFO"
-        if "ERROR" in line:
-            severity = "ERROR"
-        elif "WARN" in line:
-            severity = "WARN"
-        elif "FATAL" in line:
-            severity = "ERROR"
-
-        # Try to extract YYMMDD HHMMSS timestamp format
-        timestamp_match = re.search(r"(\d{6})\s+(\d{6})", line)
-        if timestamp_match:
-            date_str = timestamp_match.group(1)
-            time_str = timestamp_match.group(2)
-            year = int(date_str[0:2])
-            full_year = 2000 + year if year < 50 else 1900 + year
-            month, day = date_str[2:4], date_str[4:6]
-            hour, minute, second = time_str[0:2], time_str[2:4], time_str[4:6]
-            timestamp = f"{full_year}-{month}-{day}T{hour}:{minute}:{second}"
-        else:
-            timestamp = datetime.now().isoformat()
-
-        return LogLine(
-            timestamp=timestamp,
-            severity=severity,
-            component="hdfs_unknown",
-            message=line,
-            raw_line=line,
-        )
-
-    def parse_file(
-        self, filepath: str, max_lines: Optional[int] = None
-    ) -> Tuple[List[LogLine], LogHubMetadata]:
-        """Parse an entire HDFS log file."""
-        lines = []
-        timestamps = []
-        components = set()
-        severities = set()
-
-        with open(filepath, "r", encoding="utf-8", errors="replace") as f:
-            for i, line in enumerate(f):
-                if max_lines and i >= max_lines:
-                    break
-                parsed = self.parse_line(line, i)
-                if parsed:
-                    lines.append(parsed)
-                    timestamps.append(parsed.timestamp)
-                    components.add(parsed.component)
-                    severities.add(parsed.severity)
-
-        time_range = (
-            datetime.fromisoformat(min(timestamps)) if timestamps else datetime(2009, 1, 1),
-            datetime.fromisoformat(max(timestamps)) if timestamps else datetime(2009, 1, 1),
-        )
-
-        return lines, LogHubMetadata(
-            source="HDFS",
-            time_range=time_range,
-            components=list(components),
-            severities=list(severities),
-            total_lines=len(lines),
-            has_labels=False,
-        )
-
-
-class BGLLogParser:
-    """
-    Parser for BGL (Blue Gene/L) supercomputer logs.
-
-    BGL log format:
-    2006-07-28-21.36.23.281500 R813-M0-US2-C0-J01 0 [error] node_recovery:...
-
-    Format: <Timestamp> <NodeId> <JobId> [Severity] <Message>
-    """
-
-    PATTERN = re.compile(
-        r"^(?P<timestamp>\d{4}-\d{2}-\d{2}-\d{2}\.\d{2}\.\d{2}\.\d{6})\s+"
-        r"(?P<node>\S+)\s+"
-        r"(?P<job>\d+|N/A)\s+"
-        r"\[(?P<severity>[\w]+)\]\s*"
-        r"(?P<message>.*)$"
-    )
-
-    def __init__(self, seed: Optional[int] = None):
-        self.rng = random.Random(seed)
-
-    def parse_line(self, line: str, line_number: int = 0) -> Optional[LogLine]:
-        """Parse a single BGL log line."""
-        line = line.strip()
-        if not line:
-            return None
-
-        # Skip comment lines
-        if line.startswith("##"):
-            return None
-
-        match = self.PATTERN.match(line)
-        if match:
-            # Convert BGL timestamp format
-            ts = match.group("timestamp")
-            dt = datetime.strptime(ts, "%Y-%m-%d-%H.%M.%S.%f")
-
-            return LogLine(
-                timestamp=dt.isoformat(),
-                severity=self._normalize_severity(match.group("severity")),
-                component=match.group("node"),
-                message=match.group("message"),
-                raw_line=line,
-            )
-
-        return self._parse_fallback(line)
-
-    def _normalize_severity(self, severity: str) -> str:
-        """Normalize BGL severity to standard levels."""
-        sev_upper = severity.upper()
-        if sev_upper == "ERR" or "ERROR" in sev_upper:
-            return "ERROR"
-        elif "WARNING" in sev_upper or "WARN" in sev_upper:
-            return "WARN"
-        elif "FATAL" in sev_upper:
-            return "ERROR"
-        return "INFO"
-
-    def _parse_fallback(self, line: str) -> Optional[LogLine]:
-        """Fallback parser for non-standard BGL lines."""
-        severity = "INFO"
-        if "error" in line.lower():
-            severity = "ERROR"
-        elif "warning" in line.lower():
-            severity = "WARN"
-
-        timestamp_match = re.search(r"\d{4}-\d{2}-\d{2}-\d{2}\.\d{2}\.\d{2}", line)
-        timestamp = timestamp_match.group(0) if timestamp_match else datetime.now().isoformat()
-        timestamp = (
-            timestamp.replace("-", "T").replace(".", ":", 2).replace(".", ":").replace(":", "T", 1)
-        )
-
-        node_match = re.search(r"[A-Z]\d{3}-[A-Z]\d-[A-Z][A-Z]\d-[A-Z]\d\d", line)
-        node = node_match.group(0) if node_match else "unknown"
-
-        return LogLine(
-            timestamp=timestamp, severity=severity, component=node, message=line, raw_line=line
-        )
-
-    def parse_file(
-        self, filepath: str, max_lines: Optional[int] = None
-    ) -> Tuple[List[LogLine], LogHubMetadata]:
-        """Parse an entire BGL log file."""
-        lines = []
-        timestamps = []
-        components = set()
-        severities = set()
-
-        with open(filepath, "r", encoding="utf-8", errors="replace") as f:
-            for i, line in enumerate(f):
-                if max_lines and i >= max_lines:
-                    break
-                parsed = self.parse_line(line, i)
-                if parsed:
-                    lines.append(parsed)
-                    timestamps.append(parsed.timestamp)
-                    components.add(parsed.component)
-                    severities.add(parsed.severity)
-
-        time_range = (
-            datetime.fromisoformat(min(timestamps)) if timestamps else datetime(2006, 1, 1),
-            datetime.fromisoformat(max(timestamps)) if timestamps else datetime(2006, 1, 1),
-        )
-
-        return lines, LogHubMetadata(
-            source="BGL",
-            time_range=time_range,
-            components=list(components),
-            severities=list(severities),
-            total_lines=len(lines),
-            has_labels=False,
-        )
-
-
-class OpenStackLogParser:
-    """
-    Parser for OpenStack logs.
-
-    OpenStack log format (Zuul/CI style):
-    2016-08-02 18:51:17.958 3089 INFO oslo.service.periodic_task [-] ...
-
-    Format: <Timestamp> <Pid> <Level> <Source> <Content>
-    """
-
-    PATTERN = re.compile(
-        r"^(?P<timestamp>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+)\s+"
-        r"(?P<pid>\d+)\s+"
-        r"(?P<level>\w+)\s+"
-        r"(?P<source>\S+)\s+"
-        r"\[(?P<extra>.*?)\]\s*"
-        r"(?P<message>.*)$"
-    )
-
-    # OpenStack service components
-    OPENSTACK_COMPONENTS = [
-        "nova",
-        "neutron",
-        "glance",
-        "cinder",
-        "keystone",
-        "swift",
-        "horizon",
-        "ceilometer",
-        "heat",
-        "ironic",
-        "zaqar",
-        "oslo",
-    ]
-
-    def __init__(self, seed: Optional[int] = None):
-        self.rng = random.Random(seed)
-
-    def parse_line(self, line: str, line_number: int = 0) -> Optional[LogLine]:
-        """Parse a single OpenStack log line."""
-        line = line.strip()
-        if not line:
-            return None
-
-        match = self.PATTERN.match(line)
-        if match:
-            timestamp = match.group("timestamp").replace(" ", "T")
-
-            return LogLine(
-                timestamp=timestamp,
-                severity=self._normalize_severity(match.group("level")),
-                component=match.group("source"),
-                message=match.group("message"),
-                raw_line=line,
-            )
-
-        return self._parse_fallback(line)
-
-    def _normalize_severity(self, level: str) -> str:
-        """Normalize OpenStack log levels to standard levels."""
-        level_upper = level.upper()
-        if level_upper in ("ERROR", "ERR"):
-            return "ERROR"
-        elif level_upper in ("WARNING", "WARN"):
-            return "WARN"
-        elif level_upper == "CRITICAL":
-            return "ERROR"
-        elif level_upper in ("DEBUG", "TRACE"):
+        if level in ("DEBUG", "TRACE"):
             return "DEBUG"
         return "INFO"
 
-    def _parse_fallback(self, line: str) -> Optional[LogLine]:
-        """Fallback parser for non-standard OpenStack lines."""
-        severity = "INFO"
-        if "ERROR" in line or "error" in line.lower():
-            severity = "ERROR"
-        elif "WARNING" in line or "warn" in line.lower():
-            severity = "WARN"
+    def _parse_fallback(self, line: str) -> LogLine:
+        """
+        Keep a line that does not match the format.
 
-        timestamp_match = re.search(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", line)
-        timestamp = timestamp_match.group(0) if timestamp_match else datetime.now().isoformat()
-        timestamp = timestamp.replace(" ", "T")
-
+        It inherits the previous line's timestamp; using the wall clock here would
+        make episodes irreproducible and scatter ground-truth windows.
+        """
+        lowered = line.lower()
+        severity = "ERROR" if "error" in lowered else "WARN" if "warn" in lowered else "INFO"
         return LogLine(
-            timestamp=timestamp,
+            timestamp=self._last_timestamp,
             severity=severity,
-            component="openstack",
+            component="unknown",
             message=line,
             raw_line=line,
         )
@@ -396,167 +105,203 @@ class OpenStackLogParser:
     def parse_file(
         self, filepath: str, max_lines: Optional[int] = None
     ) -> Tuple[List[LogLine], LogHubMetadata]:
-        """Parse an entire OpenStack log file."""
+        """Parse a log file, returning lines in time order."""
         lines = []
-        timestamps = []
-        components = set()
-        severities = set()
-
         with open(filepath, "r", encoding="utf-8", errors="replace") as f:
-            for i, line in enumerate(f):
+            for i, raw in enumerate(f):
                 if max_lines and i >= max_lines:
                     break
-                parsed = self.parse_line(line, i)
+                parsed = self.parse_line(raw, i)
                 if parsed:
                     lines.append(parsed)
-                    timestamps.append(parsed.timestamp)
-                    components.add(parsed.component)
-                    severities.add(parsed.severity)
+        lines.sort(key=lambda line: line.timestamp)  # stable: ties keep file order
 
-        time_range = (
-            datetime.fromisoformat(min(timestamps)) if timestamps else datetime(2016, 1, 1),
-            datetime.fromisoformat(max(timestamps)) if timestamps else datetime(2016, 1, 1),
-        )
-
+        epoch = datetime(2000, 1, 1)
         return lines, LogHubMetadata(
-            source="OpenStack",
-            time_range=time_range,
-            components=list(components),
-            severities=list(severities),
+            source=self.SOURCE,
+            time_range=(
+                datetime.fromisoformat(lines[0].timestamp) if lines else epoch,
+                datetime.fromisoformat(lines[-1].timestamp) if lines else epoch,
+            ),
+            components=sorted({line.component for line in lines}),
+            severities=sorted({line.severity for line in lines}),
             total_lines=len(lines),
             has_labels=False,
         )
 
 
-class ApacheLogParser:
+class HDFSLogParser(LogHubParser):
     """
-    Parser for Apache web server error logs.
+    Parser for HDFS (Hadoop Distributed File System) logs.
 
-    Apache error log format:
-    [Wed Oct 11 14:32:52 2000] [error] [client 1.2.3.4] File does not exist: /var/www/html/favicon.ico
-
-    Format: [<Timestamp>] [Level] [client <IP>] <Message>
+    081109 203615 148 INFO dfs.DataNode$PacketResponder: PacketResponder 1 for block ...
     """
 
+    SOURCE = "HDFS"
     PATTERN = re.compile(
-        r"^\[(?P<timestamp>[^\]]+)\]\s*"
-        r"\[(?P<level>\w+)\]\s*"
-        r"(?:\[client (?P<client>[^\]]+)\])?\s*"
-        r"(?P<message>.*)$"
+        r"^(?P<stamp>\d{6}\s+\d{6})\s+(?P<pid>\d+)\s+(?P<level>\w+)\s+"
+        r"(?P<source>[\w.$]+):\s*(?P<content>.*)$"  # $ separates Java inner classes
     )
 
-    MONTH_MAP = {
-        "Jan": "01",
-        "Feb": "02",
-        "Mar": "03",
-        "Apr": "04",
-        "May": "05",
-        "Jun": "06",
-        "Jul": "07",
-        "Aug": "08",
-        "Sep": "09",
-        "Oct": "10",
-        "Nov": "11",
-        "Dec": "12",
-    }
+    def _parse(self, line: str) -> Optional[LogLine]:
+        match = self.PATTERN.match(line)
+        if not match:
+            return None
+        stamp = datetime.strptime(" ".join(match["stamp"].split()), "%y%m%d %H%M%S")
+        return LogLine(
+            timestamp=stamp.isoformat(),
+            severity=self._normalize_severity(match["level"]),
+            component=match["source"],
+            message=match["content"],
+            raw_line=line,
+        )
+
+    def render(self, line: LogLine) -> str:
+        """Format as an HDFS line."""
+        stamp = datetime.fromisoformat(line.timestamp).strftime("%y%m%d %H%M%S")
+        pid = self.rng.randint(10, 9999)
+        return f"{stamp} {pid} {line.severity} {line.component}: {line.message}"
+
+
+class BGLLogParser(LogHubParser):
+    """
+    Parser for BGL (Blue Gene/L) supercomputer logs.
+
+    - 1117838570 2005.06.03 R02-M1-N0-C:J12-U11 2005-06-03-15.42.50.363779 R02-M1-N0-C:J12-U11 \\
+      RAS KERNEL INFO instruction cache parity error corrected
+
+    The first column is LogHub's alert label. It is an answer key for LogHub's own
+    task, so it is blanked here rather than shown to the agent.
+    """
+
+    SOURCE = "BGL"
+    PATTERN = re.compile(
+        r"^\S+\s+(?P<rest>\d+\s+[\d.]+\s+(?P<node>\S+)\s+"
+        r"(?P<stamp>\d{4}-\d{2}-\d{2}-\d{2}\.\d{2}\.\d{2}\.\d{6})\s+\S+\s+"
+        r"\w+\s+\w+\s+(?P<level>\w+)\s*(?P<message>.*))$"
+    )
+
+    def _parse(self, line: str) -> Optional[LogLine]:
+        match = self.PATTERN.match(line)
+        if not match:
+            return None
+        return LogLine(
+            timestamp=datetime.strptime(match["stamp"], "%Y-%m-%d-%H.%M.%S.%f").isoformat(),
+            severity=self._normalize_severity(match["level"]),
+            component=match["node"],
+            message=match["message"],
+            raw_line=f"- {match['rest']}",
+        )
+
+    def render(self, line: LogLine) -> str:
+        """Format as a BGL line."""
+        at = datetime.fromisoformat(line.timestamp)
+        epoch = int((at - datetime(1970, 1, 1)).total_seconds())
+        level = "WARNING" if line.severity == "WARN" else line.severity
+        return (
+            f"- {epoch} {at:%Y.%m.%d} {line.component} {at:%Y-%m-%d-%H.%M.%S.%f} "
+            f"{line.component} RAS KERNEL {level} {line.message}"
+        )
+
+
+class OpenStackLogParser(LogHubParser):
+    """
+    Parser for OpenStack logs, in the LogHub and plain ISO layouts.
+
+    nova-api.log.1.2017-05-16_13:53:08 2017-05-16 00:00:00.008 25746 INFO nova.wsgi [req-...] ...
+    2024-01-15T10:23:45.123456Z INFO nova.compute.manager Starting instance ...
+    """
+
+    SOURCE = "OpenStack"
+    PATTERN = re.compile(
+        r"^(?:(?P<file>\S+\.log\S*)\s+)?(?P<stamp>\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}\.\d+)Z?\s+"
+        r"(?:(?P<pid>\d+)\s+)?(?P<level>[A-Z]+)\s+(?P<source>\S+)\s+(?P<message>.*)$"
+    )
 
     def __init__(self, seed: Optional[int] = None):
-        self.rng = random.Random(seed)
+        super().__init__(seed)
+        self._files: Dict[str, str] = {}
+        self._iso_layout = False
 
-    def parse_line(self, line: str, line_number: int = 0) -> Optional[LogLine]:
-        """Parse a single Apache error log line."""
-        line = line.strip()
-        if not line:
-            return None
-
+    def _parse(self, line: str) -> Optional[LogLine]:
         match = self.PATTERN.match(line)
+        if not match:
+            return None
+        self._iso_layout = "T" in match["stamp"]
+        if match["file"]:
+            self._files[match["source"]] = match["file"]
+        return LogLine(
+            timestamp=datetime.fromisoformat(match["stamp"].ljust(26, "0")).isoformat(),
+            severity=self._normalize_severity(match["level"]),
+            component=match["source"],
+            message=match["message"],
+            raw_line=line,
+        )
+
+    def render(self, line: LogLine) -> str:
+        """Format in whichever OpenStack layout was parsed."""
+        at = datetime.fromisoformat(line.timestamp)
+        level = "WARNING" if line.severity == "WARN" else line.severity
+        if self._iso_layout:
+            return f"{at:%Y-%m-%dT%H:%M:%S.%f}Z {level} {line.component} {line.message}"
+        prefix = self._files.get(line.component, "")
+        stamp = f"{at:%Y-%m-%d %H:%M:%S.%f}"[:-3]
+        pid = self.rng.randint(2000, 29999)
+        return f"{prefix} {stamp} {pid} {level} {line.component} [-] {line.message}".lstrip()
+
+
+class ApacheLogParser(LogHubParser):
+    """
+    Parser for Apache httpd logs: the error log (LogHub) and the access log.
+
+    [Sun Dec 04 04:47:44 2005] [notice] workerEnv.init() ok /etc/httpd/conf/workers2.properties
+    192.168.1.10 - - [15/Jan/2024:10:30:45 +0000] "GET /index.html HTTP/1.1" 200 4523 "-" "..."
+
+    The component is ``apache_<client ip>`` when there is a client, otherwise the
+    module that logged the line (``mod_jk``, ``workerEnv.init``).
+    """
+
+    SOURCE = "Apache"
+    ERROR_PATTERN = re.compile(
+        r"^\[(?P<stamp>\w{3} \w{3} \d+ \d{2}:\d{2}:\d{2} \d{4})\]\s*\[(?P<level>\w+)\]\s*"
+        r"(?:\[client (?P<client>[^\]]+)\]\s*)?(?P<message>.*)$"
+    )
+    ACCESS_PATTERN = re.compile(
+        r"^(?P<client>[\d.]+)\s+\S+\s+\S+\s+\[(?P<stamp>[^\]]+)\]\s+(?P<message>\"[^\"]*\"\s+"
+        r"(?P<status>\d{3}).*)$"
+    )
+
+    def _parse(self, line: str) -> Optional[LogLine]:
+        match = self.ERROR_PATTERN.match(line)
         if match:
-            timestamp_str = match.group("timestamp")
-            timestamp = self._parse_apache_timestamp(timestamp_str)
-
-            client = match.group("client") or "unknown"
-
+            words = match["message"].split()
+            module = words[0].strip("()") if words else "httpd"
             return LogLine(
-                timestamp=timestamp,
-                severity=self._normalize_severity(match.group("level")),
-                component=f"apache_{client}",
-                message=match.group("message"),
+                timestamp=datetime.strptime(match["stamp"], "%a %b %d %H:%M:%S %Y").isoformat(),
+                severity=self._normalize_severity(match["level"]),
+                component=f"apache_{match['client']}" if match["client"] else module,
+                message=match["message"],
                 raw_line=line,
             )
+        match = self.ACCESS_PATTERN.match(line)
+        if match:
+            stamp = datetime.strptime(match["stamp"], "%d/%b/%Y:%H:%M:%S %z")
+            return LogLine(
+                timestamp=stamp.astimezone(timezone.utc).replace(tzinfo=None).isoformat(),
+                severity="ERROR" if int(match["status"]) >= 500 else "INFO",
+                component=f"apache_{match['client']}",
+                message=match["message"],
+                raw_line=line,
+            )
+        return None
 
-        return self._parse_fallback(line)
-
-    def _parse_apache_timestamp(self, ts: str) -> str:
-        """Convert Apache timestamp to ISO format."""
-        # Format: "Wed Oct 11 14:32:52 2000"
-        parts = ts.split()
-        if len(parts) >= 5:
-            day, month, day_num, time, year = parts[:5]
-            month_num = self.MONTH_MAP.get(month, "01")
-            return f"{year}-{month_num}-{day_num}T{time}"
-        return datetime.now().isoformat()
-
-    def _normalize_severity(self, level: str) -> str:
-        """Normalize Apache log levels to standard levels."""
-        level_upper = level.upper()
-        if level_upper in ("ERROR", "CRIT", "ALERT", "EMERG"):
-            return "ERROR"
-        elif level_upper in ("WARNING", "WARN"):
-            return "WARN"
-        elif level_upper == "NOTICE":
-            return "INFO"
-        return "INFO"
-
-    def _parse_fallback(self, line: str) -> Optional[LogLine]:
-        """Fallback parser for non-standard Apache lines."""
-        severity = "INFO"
-        if "error" in line.lower():
-            severity = "ERROR"
-        elif "warn" in line.lower():
-            severity = "WARN"
-
-        timestamp_match = re.search(r"\d{4}-\d{2}-\d{2}|\[\w+ \w+ \d+ \d{2}:\d{2}:\d{2}", line)
-        timestamp = timestamp_match.group(0) if timestamp_match else datetime.now().isoformat()
-        if timestamp.startswith("["):
-            timestamp = timestamp[1:]
-
-        return LogLine(
-            timestamp=timestamp, severity=severity, component="apache", message=line, raw_line=line
-        )
-
-    def parse_file(
-        self, filepath: str, max_lines: Optional[int] = None
-    ) -> Tuple[List[LogLine], LogHubMetadata]:
-        """Parse an entire Apache log file."""
-        lines = []
-        timestamps = []
-        components = set()
-        severities = set()
-
-        with open(filepath, "r", encoding="utf-8", errors="replace") as f:
-            for i, line in enumerate(f):
-                if max_lines and i >= max_lines:
-                    break
-                parsed = self.parse_line(line, i)
-                if parsed:
-                    lines.append(parsed)
-                    timestamps.append(parsed.timestamp)
-                    components.add(parsed.component)
-                    severities.add(parsed.severity)
-
-        time_range = (
-            datetime.fromisoformat(min(timestamps)) if timestamps else datetime(2016, 1, 1),
-            datetime.fromisoformat(max(timestamps)) if timestamps else datetime(2016, 1, 1),
-        )
-
-        return lines, LogHubMetadata(
-            source="Apache",
-            time_range=time_range,
-            components=list(components),
-            severities=list(severities),
-            total_lines=len(lines),
-            has_labels=False,
-        )
+    def render(self, line: LogLine) -> str:
+        """Format as an Apache error-log line."""
+        stamp = datetime.fromisoformat(line.timestamp).strftime("%a %b %d %H:%M:%S %Y")
+        level = {"ERROR": "error", "WARN": "warn"}.get(line.severity, "notice")
+        client = line.component.removeprefix("apache_")
+        origin = f"[client {client}]" if client != line.component else line.component
+        return f"[{stamp}] [{level}] {origin} {line.message}"
 
 
 class LogHubFactory:
@@ -589,8 +334,8 @@ class LogHubFactory:
         Returns:
             Appropriate parser instance
         """
-        source_upper = source.upper()
-        parser_class = cls.PARSERS.get(source_upper)
+        by_name = {name.lower(): parser for name, parser in cls.PARSERS.items()}
+        parser_class = by_name.get(source.lower())
         if parser_class is None:
             raise ValueError(f"Unknown log source: {source}. Available: {list(cls.PARSERS.keys())}")
         return parser_class(seed=seed)
@@ -770,7 +515,7 @@ class LogHubSampler:
 
 def load_loghub_sample(
     source: str,
-    data_dir: str = "./data/loghub",
+    data_dir: str = DEFAULT_LOGHUB_DIR,
     max_lines: Optional[int] = None,
     seed: Optional[int] = None,
 ) -> Tuple[List[LogLine], LogHubMetadata]:
@@ -786,21 +531,14 @@ def load_loghub_sample(
     Returns:
         Tuple of (parsed logs, metadata)
     """
-    # Map sources to filenames
-    filenames = {
-        "HDFS": "hdfs.log",
-        "BGL": "bgl.log",
-        "OpenStack": "openstack.log",
-        "Apache": "apache_error.log",
-    }
-
-    filename = filenames.get(source.upper())
-    if filename is None:
+    if source.lower() not in {name.lower() for name in LogHubFactory.PARSERS}:
         raise ValueError(f"Unknown source: {source}")
 
-    filepath = os.path.join(data_dir, filename)
+    filepath = os.path.join(data_dir, f"{source.lower()}_2k.log")
 
     if not os.path.exists(filepath):
-        raise FileNotFoundError(f"LogHub file not found: {filepath}")
+        raise FileNotFoundError(
+            f"LogHub file not found: {filepath}. Run: python scripts/fetch_loghub.py"
+        )
 
     return LogHubFactory.parse_file(filepath, source=source, max_lines=max_lines)

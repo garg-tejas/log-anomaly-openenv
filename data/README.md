@@ -1,6 +1,9 @@
 # LogHub Data Directory
 
-This directory contains optional real-world log samples from the LogHub dataset.
+This directory holds log data for the optional LogHub mode.
+
+- `*_sample.log` (committed): short samples in each source's format, so LogHub mode works offline.
+- `loghub/*_2k.log` (not committed): real log samples from the public LogHub dataset, used automatically once downloaded.
 
 ## Adding LogHub Data (Optional)
 
@@ -15,23 +18,13 @@ The environment works with synthetic logs by default. To enhance real-world util
 
 ### Download Instructions
 
-1. Visit the LogHub repository: https://github.com/logpai/loghub
-2. Download sample logs from the datasets you want
-3. Place them in this directory with the naming convention:
-   - `hdfs_sample.log`
-   - `bgl_sample.log`
-   - `openstack_sample.log`
-   - `apache_sample.log`
-
-### Example: Adding HDFS Sample
-
 ```bash
-# Download HDFS sample (approximately 1500 lines)
-wget https://raw.githubusercontent.com/logpai/loghub/master/HDFS/HDFS_2k.log_structured.csv -O hdfs_sample.log
-
-# Or manually download and rename
-# The parser will automatically detect and parse the LogHub format
+python scripts/fetch_loghub.py
 ```
+
+This downloads the 2,000-line sample of each source into `data/loghub/` and verifies its SHA-256 checksum. To add files by hand, use the names `hdfs_2k.log`, `bgl_2k.log`, `openstack_2k.log` and `apache_2k.log`, in raw log format rather than the `_structured.csv` files.
+
+LogHub's own lines are real and unlabelled here, so they can contain genuine errors besides the injected anomaly.
 
 ## Fallback Behavior
 
@@ -45,7 +38,7 @@ When resetting the environment, you can specify the data source:
 # Use synthetic logs (default)
 env.reset(difficulty="easy", data_source="synthetic")
 
-# Use LogHub HDFS logs (if hdfs_sample.log exists)
+# Use LogHub HDFS logs (log_source: HDFS, BGL, OpenStack or Apache)
 env.reset(difficulty="easy", data_source="loghub", log_source="HDFS")
 ```
 
