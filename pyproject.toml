@@ -27,7 +27,6 @@ dependencies = [
     "python-dotenv>=1.0.0",
     "openenv-core>=0.2.2",
     "websockets>=15.0.1",
-    "huggingface-hub>=1.8.0",
 ]
 
 [project.optional-dependencies]
@@ -43,7 +42,6 @@ dev = [
 ]
 baseline = [
     "openai>=1.0.0",
-    "tqdm>=4.66.0",
 ]
 training = [
     "trl>=0.29.0",
@@ -52,7 +50,6 @@ training = [
     "datasets>=3.0.0",
     "accelerate>=1.0.0",
     "torch>=2.0.0",
-    "tqdm>=4.66.0",
 ]
 training-vllm = [
     "trl>=0.29.0",
@@ -62,7 +59,6 @@ training-vllm = [
     "accelerate>=1.0.0",
     "torch>=2.0.0",
     "vllm>=0.6.0",
-    "tqdm>=4.66.0",
 ]
 all = [
     "fastapi>=0.104.0",
@@ -80,7 +76,6 @@ all = [
     "jmespath>=1.0.0",
     "datasets>=3.0.0",
     "accelerate>=1.0.0",
-    "tqdm>=4.66.0",
 ]
 
 [project.scripts]

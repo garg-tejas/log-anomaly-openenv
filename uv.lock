@@ -2447,7 +2447,6 @@ source = { editable = "." }
 dependencies = [
     { name = "fastapi" },
     { name = "httpx" },
-    { name = "huggingface-hub" },
     { name = "openenv-core" },
     { name = "pydantic" },
     { name = "python-dotenv" },
@@ -2469,14 +2468,12 @@ all = [
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "ruff" },
-    { name = "tqdm" },
     { name = "transformers" },
     { name = "trl" },
     { name = "uvicorn" },
 ]
 baseline = [
     { name = "openai" },
-    { name = "tqdm" },
 ]
 dev = [
     { name = "black" },
@@ -2493,7 +2490,6 @@ training = [
     { name = "datasets" },
     { name = "jmespath" },
     { name = "torch" },
-    { name = "tqdm" },
     { name = "transformers" },
     { name = "trl" },
 ]
@@ -2502,7 +2498,6 @@ training-vllm = [
     { name = "datasets" },
     { name = "jmespath" },
     { name = "torch" },
-    { name = "tqdm" },
     { name = "transformers" },
     { name = "trl" },
     { name = "vllm" },
@@ -2528,7 +2523,6 @@ requires-dist = [
     { name = "fastapi", marker = "extra == 'all'", specifier = ">=0.104.0" },
     { name = "httpx", specifier = ">=0.25.0" },
     { name = "httpx", marker = "extra == 'all'", specifier = ">=0.25.0" },
-    { name = "huggingface-hub", specifier = ">=1.8.0" },
     { name = "jmespath", marker = "extra == 'all'", specifier = ">=1.0.0" },
     { name = "jmespath", marker = "extra == 'training'", specifier = ">=1.0.0" },
     { name = "jmespath", marker = "extra == 'training-vllm'", specifier = ">=1.0.0" },
@@ -2551,10 +2545,6 @@ requires-dist = [
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.1.0" },
     { name = "torch", marker = "extra == 'training'", specifier = ">=2.0.0" },
     { name = "torch", marker = "extra == 'training-vllm'", specifier = ">=2.0.0" },
-    { name = "tqdm", marker = "extra == 'all'", specifier = ">=4.66.0" },
-    { name = "tqdm", marker = "extra == 'baseline'", specifier = ">=4.66.0" },
-    { name = "tqdm", marker = "extra == 'training'", specifier = ">=4.66.0" },
-    { name = "tqdm", marker = "extra == 'training-vllm'", specifier = ">=4.66.0" },
     { name = "transformers", marker = "extra == 'all'", specifier = ">=5.2.0" },
     { name = "transformers", marker = "extra == 'training'", specifier = ">=5.2.0" },
     { name = "transformers", marker = "extra == 'training-vllm'", specifier = ">=5.2.0" },
