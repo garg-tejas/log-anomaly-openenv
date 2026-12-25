@@ -24,8 +24,7 @@ from __future__ import annotations
 
 import os
 import sys
-from collections import deque
-from typing import Any, Deque, Dict, List, Optional
+from typing import List, Optional
 
 # Add parent directory to path for imports
 _parent_dir = os.path.dirname(os.path.abspath(__file__))
@@ -305,6 +304,55 @@ BEGIN INVESTIGATION"""
         return "\n".join(feedback_parts)
 
 
+class Curriculum:
+    """
+    Difficulty and recent results, shared by the environments of one training run.
+
+    TRL resets the environments of a batch one after another, then plays them, and
+    keeps the instances for the next batch. A batch must have a single difficulty: GRPO
+    ranks several answers to one prompt, so they have to be about the same log. The
+    difficulty is therefore fixed until an environment comes back for its next episode.
+    """
+
+    WARMUP_EPISODES = 20
+    MEDIUM_THRESHOLD = 0.4  # Success rate to advance to medium
+    HARD_THRESHOLD = 0.7  # Success rate to advance to hard
+    SUCCESS_THRESHOLD = 0.5  # Reward threshold to count as success
+    WINDOW_SIZE = 10  # Episodes to consider for success rate, or the last batch if larger
+
+    def __init__(self) -> None:
+        self.difficulty = "easy"
+        self.finished_episodes = 0
+        self._successes: List[bool] = []
+        self._batch: List[LogAnomalyTrainingEnv] = []
+
+    def join(self, env: LogAnomalyTrainingEnv) -> str:
+        """Register an environment that starts an episode and return its difficulty."""
+        if env in self._batch:
+            results = [member.reward >= self.SUCCESS_THRESHOLD for member in self._batch]
+            self._successes = (self._successes + results)[-max(self.WINDOW_SIZE, len(results)) :]
+            self.finished_episodes += len(results)
+            self._batch = []
+            self.difficulty = self._select_difficulty()
+        self._batch.append(env)
+        return self.difficulty
+
+    def _select_difficulty(self) -> str:
+        if self.finished_episodes < self.WARMUP_EPISODES:
+            return "easy"
+        success_rate = sum(self._successes) / len(self._successes)
+        selected = "easy"
+        if success_rate >= self.HARD_THRESHOLD:
+            selected = "hard"
+        elif success_rate >= self.MEDIUM_THRESHOLD:
+            selected = "medium"
+        logger.debug(f"Curriculum: success_rate={success_rate:.2f}, selected={selected}")
+        return selected
+
+
+SHARED_CURRICULUM = Curriculum()
+
+
 class CurriculumLogAnomalyEnv(LogAnomalyTrainingEnv):
     """
     Curriculum learning wrapper that progressively increases difficulty.
@@ -319,11 +367,6 @@ class CurriculumLogAnomalyEnv(LogAnomalyTrainingEnv):
 
     Success is defined as reward >= 0.5.
 
-    Attributes:
-        episode_count: Total episodes played
-        success_history: Deque of recent success/failure (1/0)
-        window_size: Number of episodes to consider for success rate
-
     Example:
         env = CurriculumLogAnomalyEnv()
         # First 20 episodes are always easy
@@ -335,95 +378,26 @@ class CurriculumLogAnomalyEnv(LogAnomalyTrainingEnv):
             # ... agent plays ...
     """
 
-    # Curriculum thresholds
-    WARMUP_EPISODES = 20
-    MEDIUM_THRESHOLD = 0.4  # Success rate to advance to medium
-    HARD_THRESHOLD = 0.7  # Success rate to advance to hard
-    SUCCESS_THRESHOLD = 0.5  # Reward threshold to count as success
-    WINDOW_SIZE = 10  # Episodes to consider for success rate
-
-    def __init__(self):
-        """Initialize the curriculum environment."""
+    def __init__(self, curriculum: Curriculum = SHARED_CURRICULUM):
+        """Join a curriculum, by default the one shared by the whole process."""
         super().__init__()
-        self.episode_count: int = 0
-        self.success_history: Deque[int] = deque(maxlen=self.WINDOW_SIZE)
-        self._current_auto_difficulty: str = "easy"
+        self._curriculum = curriculum
 
     def reset(self, difficulty: str = "auto", seed: Optional[int] = None, **kwargs) -> str:
         """
         Start a new episode with auto-selected or specified difficulty.
 
-        If difficulty is "auto", it will be automatically selected
-        based on the agent's recent performance (curriculum learning).
-
         Args:
-            difficulty: Difficulty level or "auto" for curriculum selection
+            difficulty: Difficulty level, or "auto" to let the curriculum decide
             seed: Optional random seed for reproducibility
             **kwargs: Additional parameters passed to parent reset
 
         Returns:
             Initial observation string.
         """
-        # Record previous episode result if we have one
-        if self._last_observation is not None and self.episode_count > 0:
-            success = 1 if self.reward >= self.SUCCESS_THRESHOLD else 0
-            self.success_history.append(success)
-
-        self.episode_count += 1
-
-        # Auto-select difficulty if not specified
         if difficulty == "auto":
-            difficulty = self._select_difficulty()
-            self._current_auto_difficulty = difficulty
-
+            difficulty = self._curriculum.join(self)
         return super().reset(difficulty=difficulty, seed=seed, **kwargs)
-
-    def _select_difficulty(self) -> str:
-        """
-        Select difficulty based on recent performance.
-
-        Returns:
-            Selected difficulty level ("easy", "medium", "hard")
-        """
-        # Warmup phase: always easy
-        if self.episode_count <= self.WARMUP_EPISODES:
-            logger.debug(f"Curriculum: Warmup phase (episode {self.episode_count}), using easy")
-            return "easy"
-
-        # Not enough history yet
-        if len(self.success_history) < self.WINDOW_SIZE // 2:
-            return "easy"
-
-        # Calculate success rate
-        success_rate = sum(self.success_history) / len(self.success_history)
-
-        if success_rate >= self.HARD_THRESHOLD:
-            selected = "hard"
-        elif success_rate >= self.MEDIUM_THRESHOLD:
-            selected = "medium"
-        else:
-            selected = "easy"
-
-        logger.debug(f"Curriculum: success_rate={success_rate:.2f}, selected={selected}")
-        return selected
-
-    @property
-    def current_success_rate(self) -> float:
-        """Get current success rate over recent episodes."""
-        if not self.success_history:
-            return 0.0
-        return sum(self.success_history) / len(self.success_history)
-
-    @property
-    def curriculum_stats(self) -> Dict[str, Any]:
-        """Get curriculum learning statistics."""
-        return {
-            "episode_count": self.episode_count,
-            "current_difficulty": self._current_auto_difficulty,
-            "success_rate": self.current_success_rate,
-            "history_size": len(self.success_history),
-            "in_warmup": self.episode_count <= self.WARMUP_EPISODES,
-        }
 
 
 # Convenience function for creating reward function

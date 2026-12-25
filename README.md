@@ -167,7 +167,7 @@ The web app includes the default Playground and a custom Visualization tab for i
 
 ### Using HTTP Endpoints
 
-`/reset` returns an `episode_id`. Pass it to `/step?episode_id=...` when running several episodes at once; without it, the most recently used HTTP episode is used.
+`/reset` returns an `episode_id`, or 422 if an option such as `difficulty` has an unknown value. Pass it to `/step?episode_id=...` when running several episodes at once; without it, the most recently used HTTP episode is used.
 
 ```bash
 # Start episode
@@ -341,7 +341,7 @@ python inference.py --difficulty all --episodes 2  # default: 2 per difficulty
 python inference.py --episodes 20 --json results/my_model.json --summary-to-stderr
 ```
 
-A failed LLM call ends the episode and is reported separately from the scores. By default nothing answers on the model's behalf; `--assist` turns the scripted fallbacks back on.
+A failed LLM call or a lost environment ends the episode and is reported separately from the scores. By default nothing answers on the model's behalf; `--assist` turns the scripted fallbacks back on.
 
 ### Environment Variables
 
@@ -429,7 +429,7 @@ The environment supports progressive difficulty training:
 
 Enable with `--curriculum` flag or use `CurriculumLogAnomalyEnv` directly.
 
-Each dataset row carries a `seed`, so all generations for one prompt investigate the same log and GRPO compares answers to the same question.
+Each dataset row carries a `seed`, so all generations for one prompt investigate the same log and GRPO compares answers to the same question. The curriculum is shared by every environment in the process and picks one difficulty per batch, so this also holds with `--curriculum`.
 
 ### vLLM Integration
 
@@ -452,12 +452,14 @@ Use the environment factory directly in your training code:
 
 ```python
 from training_client import LogAnomalyTrainingEnv, CurriculumLogAnomalyEnv
-from training_prompts import create_training_dataset_dict
+from training_prompts import create_curriculum_dataset_dict, create_training_dataset_dict
 from trl import GRPOTrainer, GRPOConfig
 from datasets import Dataset
 
-# Create dataset
-data = create_training_dataset_dict(num_easy=100, num_medium=100, num_hard=100)
+# Create dataset: difficulty is "auto", so the curriculum decides
+data = create_curriculum_dataset_dict(300)
+# Fixed difficulties, for LogAnomalyTrainingEnv:
+# data = create_training_dataset_dict(num_easy=100, num_medium=100, num_hard=100)
 dataset = Dataset.from_dict(data)
 
 # Define reward function

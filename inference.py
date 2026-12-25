@@ -37,6 +37,7 @@ from typing import Any, Dict, List, Optional
 
 from openai import OpenAI
 from dotenv import load_dotenv
+from pydantic import ValidationError
 import os
 
 load_dotenv()
@@ -266,13 +267,16 @@ RULES:
             if lang == "json" or content.startswith("{"):
                 data = self._extract_json(content)
                 if data:
-                    return LogAction(
-                        action_type="submit",
-                        anomaly_type=data.get("anomaly_type", "error_spike"),
-                        component=data.get("component", "unknown"),
-                        start_time=data.get("start_time", ""),
-                        end_time=data.get("end_time", ""),
-                    )
+                    try:
+                        return LogAction(
+                            action_type="submit",
+                            anomaly_type=data.get("anomaly_type", "error_spike"),
+                            component=data.get("component", "unknown"),
+                            start_time=data.get("start_time", ""),
+                            end_time=data.get("end_time", ""),
+                        )
+                    except ValidationError:
+                        continue  # e.g. a list of components: treat it as unparseable
 
             # Bash = command
             if lang in ("bash", "sh", "") and not content.startswith("{"):
@@ -387,14 +391,14 @@ async def run_episode(
     Run a single episode with structured logging.
 
     Returns:
-        Dict with task, score, steps, rewards and whether the LLM call failed
+        Dict with task, score, steps, rewards and whether the LLM or the environment failed
     """
     rewards: List[float] = []
     steps_taken = 0
     command_history: List[Dict[str, Any]] = []
     score = 0.0
     success = False
-    failed = False
+    llm_failed = env_failed = False
 
     # Log start
     log_start(task=task_name, env=BENCHMARK, model=model_name)
@@ -489,7 +493,8 @@ async def run_episode(
         success = False
         if not rewards:
             rewards = [0.0]
-        failed = isinstance(e, LLMError)
+        llm_failed = isinstance(e, LLMError)
+        env_failed = not llm_failed
         error = " ".join(str(e).split())
         log_step(step=steps_taken + 1, action="error", reward=0.0, done=True, error=error)
 
@@ -504,7 +509,8 @@ async def run_episode(
         "score": round(score, 4),
         "steps": steps_taken,
         "rewards": rewards,
-        "llm_failed": failed,
+        "llm_failed": llm_failed,
+        "env_failed": env_failed,
     }
 
 
@@ -620,14 +626,15 @@ async def main() -> None:
 
 
 def summarize(results: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Mean score per difficulty. Episodes where the LLM call failed are left out."""
-    scored = [r for r in results if not r["llm_failed"]]
+    """Mean score per difficulty. Episodes the model could not finish are left out."""
+    scored = [r for r in results if not r["llm_failed"] and not r["env_failed"]]
     by_difficulty: Dict[str, List[float]] = {}
     for r in scored:
         by_difficulty.setdefault(r["difficulty"], []).append(r["score"])
     return {
         "episodes": len(scored),
-        "llm_failures": len(results) - len(scored),
+        "llm_failures": sum(r["llm_failed"] for r in results),
+        "env_failures": sum(r["env_failed"] for r in results),
         "mean_score": round(mean(r["score"] for r in scored), 3) if scored else None,
         "by_difficulty": {k: round(mean(v), 3) for k, v in by_difficulty.items()},
     }

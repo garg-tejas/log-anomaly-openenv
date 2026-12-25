@@ -2,8 +2,10 @@
 # /// script
 # requires-python = ">=3.10"
 # dependencies = [
-#     "trl>=0.12.0",
-#     "transformers>=4.45.0",
+#     "openenv-core>=0.2.2",
+#     "trl>=0.29.0",
+#     "transformers>=5.2.0",
+#     "jmespath>=1.0.0",
 #     "datasets>=3.0.0",
 #     "accelerate>=1.0.0",
 #     "vllm>=0.6.0",
@@ -36,7 +38,7 @@ Usage:
 Requirements:
     pip install -e ".[training]"
     # or
-    pip install trl transformers datasets accelerate vllm
+    pip install openenv-core trl transformers jmespath datasets accelerate vllm
 """
 
 import argparse
@@ -157,7 +159,7 @@ def parse_args():
     # Logging
     parser.add_argument(
         "--log-completions",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         default=True,
         help="Log completions during training",
     )
@@ -174,21 +176,15 @@ def parse_args():
 def create_dataset(num_samples: int, difficulty: str):
     """Create the training dataset."""
     from datasets import Dataset
-    from training_prompts import create_training_dataset_dict, get_diverse_prompts
+    from training_prompts import (
+        create_curriculum_dataset_dict,
+        create_training_dataset_dict,
+        get_diverse_prompts,
+    )
 
     if difficulty == "curriculum":
-        # For curriculum learning, we only need prompts - difficulty is auto-selected
-        # Use easy prompts as starting point, env will adjust
-        prompts = get_diverse_prompts("easy", num_samples)
-        return Dataset.from_dict(
-            {
-                "prompt": prompts,
-                "difficulty": ["auto"] * num_samples,  # Will be selected by curriculum
-                "seed": list(range(num_samples)),
-            }
-        )
-
-    if difficulty == "all":
+        data = create_curriculum_dataset_dict(num_samples)
+    elif difficulty == "all":
         # Equal split across difficulties
         per_diff = num_samples // 3
         data = create_training_dataset_dict(
@@ -263,7 +259,7 @@ def main():
     except ImportError as e:
         logger.error(
             "TRL not installed. Install with: pip install -e '.[training]' "
-            "or pip install trl transformers datasets accelerate vllm"
+            "or pip install openenv-core trl transformers jmespath datasets accelerate vllm"
         )
         raise SystemExit(1) from e
 
@@ -304,7 +300,7 @@ def main():
         config_kwargs["use_vllm"] = True
         config_kwargs["vllm_mode"] = args.vllm_mode
         if args.vllm_mode == "server":
-            config_kwargs["vllm_server_url"] = args.vllm_server_url
+            config_kwargs["vllm_server_base_url"] = args.vllm_server_url
 
     # W&B configuration
     if args.wandb_project:

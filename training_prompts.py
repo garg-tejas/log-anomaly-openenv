@@ -287,7 +287,6 @@ def create_training_dataset_dict(
     num_easy: int = 100,
     num_medium: int = 100,
     num_hard: int = 100,
-    include_system: bool = True,
 ) -> Dict[str, List]:
     """
     Create a dataset dictionary ready for HuggingFace datasets.
@@ -296,7 +295,6 @@ def create_training_dataset_dict(
         num_easy: Number of easy samples
         num_medium: Number of medium samples
         num_hard: Number of hard samples
-        include_system: Whether to include system messages
 
     Returns:
         Dict with "prompt", "difficulty" and "seed" keys. TRL passes the extra columns
@@ -318,6 +316,20 @@ def create_training_dataset_dict(
     }
 
 
+def create_curriculum_dataset_dict(num_samples: int = 300) -> Dict[str, List]:
+    """
+    Create a dataset whose difficulty is left to CurriculumLogAnomalyEnv.
+
+    The prompts are the medium ones, which name every anomaly type: the easy and hard
+    prompts state the answer's type, which would be wrong at another level.
+    """
+    return {
+        "prompt": get_diverse_prompts("medium", num_samples),
+        "difficulty": ["auto"] * num_samples,
+        "seed": list(range(num_samples)),
+    }
+
+
 __all__ = [
     "TrainingPrompt",
     "TRAINING_PROMPTS",
@@ -325,6 +337,7 @@ __all__ = [
     "get_prompt_messages",
     "get_diverse_prompts",
     "create_training_dataset_dict",
+    "create_curriculum_dataset_dict",
     "SYSTEM_PROMPT_EASY",
     "SYSTEM_PROMPT_MEDIUM",
     "SYSTEM_PROMPT_HARD",
