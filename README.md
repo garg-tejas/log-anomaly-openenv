@@ -94,7 +94,7 @@ RL training is optional and not required for Round 1 submission.
 ### Prerequisites
 
 - Python 3.10 or higher
-- pip or uv
+- [uv](https://docs.astral.sh/uv/)
 - Linux with GNU coreutils, grep, sed, findutils and awk (gawk recommended). On macOS or Windows, use Docker.
 
 ### From Source
@@ -105,10 +105,8 @@ git clone https://github.com/garg-tejas/log-anomaly-openenv.git
 cd log-anomaly-openenv
 
 # Install dependencies
-pip install -e ".[all]"
-
-# Or with uv
-uv sync
+uv sync --extra all
+source .venv/bin/activate
 ```
 
 ## Quick Start
@@ -397,10 +395,10 @@ Train your own log investigation agent using Group Relative Policy Optimization.
 
 ```bash
 # Install training dependencies
-pip install -e ".[training]"
+uv sync --extra training
 
 # Or with vLLM for faster inference
-pip install -e ".[training-vllm]"
+uv sync --extra training-vllm
 ```
 
 ### Quick Start Training
@@ -547,7 +545,8 @@ After each episode, read `env.reward` (0.0-1.0) for the grading result.
 
 ```bash
 # Install dev dependencies
-pip install -e ".[dev]"
+uv sync --extra dev
+source .venv/bin/activate
 
 # Run tests
 pytest tests/ -v
@@ -589,14 +588,14 @@ log-anomaly-openenv/
 ### HuggingFace Spaces
 
 ```bash
-# Install OpenEnv CLI
-pip install openenv-core
+# Install the project, which includes the OpenEnv and Hugging Face CLIs
+uv sync
 
 # Login to HuggingFace
-huggingface-cli login
+uv run hf auth login
 
 # Push to Spaces
-openenv push --repo-id your-username/log-anomaly-env
+uv run openenv push --repo-id your-username/log-anomaly-env
 ```
 
 ### Docker

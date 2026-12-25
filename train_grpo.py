@@ -36,9 +36,7 @@ Usage:
     python train_grpo.py --model Qwen/Qwen3-0.6B --num-samples 20 --num-generations 2
 
 Requirements:
-    pip install -e ".[training]"
-    # or
-    pip install openenv-core trl transformers jmespath datasets accelerate vllm
+    uv sync --extra training         # or --extra training-vllm
 """
 
 import argparse
@@ -218,10 +216,7 @@ def main():
     try:
         from trl import GRPOConfig, GRPOTrainer
     except ImportError as e:
-        logger.error(
-            "TRL not installed. Install with: pip install -e '.[training]' "
-            "or pip install openenv-core trl transformers jmespath datasets accelerate vllm"
-        )
+        logger.error("TRL not installed. Install with: uv sync --extra training")
         raise SystemExit(1) from e
 
     logger.info("Creating training dataset...")

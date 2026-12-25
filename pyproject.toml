@@ -110,7 +110,6 @@ include = [
     "data/*.md",
     "openenv.yaml",
     "README.md",
-    "requirements.txt",
     "Dockerfile",
 ]
 

@@ -6,6 +6,8 @@
 
 FROM python:3.11-slim
 
+COPY --from=ghcr.io/astral-sh/uv:0.13.4 /uv /usr/local/bin/uv
+
 # Install system dependencies for log analysis commands
 RUN apt-get update && apt-get install -y --no-install-recommends \
     grep \
@@ -25,22 +27,24 @@ USER user
 
 # Set environment variables
 ENV HOME=/home/user \
-    PATH=/home/user/.local/bin:$PATH \
+    PATH=/home/user/app/.venv/bin:$PATH \
+    UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy \
+    UV_PYTHON_DOWNLOADS=never \
     PYTHONUNBUFFERED=1 \
     LOG_ANOMALY_LOG_LEVEL=INFO
 
 WORKDIR $HOME/app
 
-# Copy requirements first for better caching
-COPY --chown=user requirements.txt /tmp/requirements.txt
-RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir -r /tmp/requirements.txt
+# Install locked dependencies first for better caching
+COPY --chown=user pyproject.toml uv.lock ./
+RUN uv sync --locked --no-dev --extra baseline --no-install-project --no-cache
 
 # Copy all project files
 COPY --chown=user . $HOME/app
 
 # Install the package
-RUN pip install --no-cache-dir -e $HOME/app
+RUN uv sync --locked --no-dev --extra baseline --no-cache
 
 # Create directories for outputs
 RUN mkdir -p $HOME/app/outputs/logs $HOME/app/outputs/evals
