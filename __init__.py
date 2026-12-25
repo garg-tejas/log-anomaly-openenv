@@ -4,20 +4,15 @@ Log Anomaly Investigation Environment.
 A real-world OpenEnv environment for training AI agents to investigate
 log anomalies using bash command exploration.
 
-Example:
-    >>> from log_anomaly_env import LogAnomalyEnv, InvestigationAction, BashCommand
+Example (with a server on port 8000):
+    >>> from client import LogAnomalyEnvClient
+    >>> from models import LogAction
     >>>
-    >>> with LogAnomalyEnv(base_url="http://localhost:8000") as env:
+    >>> with LogAnomalyEnvClient(base_url="http://localhost:8000").sync() as env:
     ...     result = env.reset(difficulty="easy")
-    ...     print(f"Steps remaining: {result['observation']['steps_remaining']}")
-    ...
-    ...     # Execute a bash command
-    ...     action = InvestigationAction(
-    ...         action_type="bash",
-    ...         bash_command=BashCommand(command="grep ERROR log.txt | head -20")
-    ...     )
-    ...     result = env.step(action)
-    ...     print(result['observation']['command_output'][:200])
+    ...     print(f"Steps remaining: {result.observation.steps_remaining}")
+    ...     result = env.step(LogAction(action_type="bash", command="grep ERROR log.txt | head"))
+    ...     print(result.observation.command_output)
 """
 
 from models import (
