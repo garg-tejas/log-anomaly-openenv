@@ -27,6 +27,7 @@ from typing import Any, Dict, Optional
 
 from openenv.core.env_client import EnvClient
 from openenv.core.client_types import StepResult
+from websockets.exceptions import WebSocketException
 
 # Add models to path
 _parent_dir = os.path.dirname(os.path.abspath(__file__))
@@ -155,13 +156,10 @@ class LogAnomalyEnvClient(EnvClient[LogAction, LogObservation, LogState]):
 
     async def _send_with_retry(self, message: Dict[str, Any]) -> Dict[str, Any]:
         """
-        Send message with exponential backoff retry on failure.
+        Send message, reconnecting with exponential backoff if the connection fails.
 
-        Args:
-            message: Message to send
-
-        Returns:
-            Server response
+        Only for messages that do not depend on the session: a new connection gets a
+        new environment. Errors reported by the server are raised, not retried.
 
         Raises:
             ConnectionError: If all retries fail
@@ -172,7 +170,7 @@ class LogAnomalyEnvClient(EnvClient[LogAction, LogObservation, LogState]):
         for attempt in range(self._max_retries):
             try:
                 return await self._send_and_receive(message)
-            except Exception as e:
+            except (OSError, asyncio.TimeoutError, WebSocketException) as e:
                 last_error = e
                 if attempt < self._max_retries - 1:
                     logger.warning(
@@ -181,15 +179,24 @@ class LogAnomalyEnvClient(EnvClient[LogAction, LogObservation, LogState]):
                     )
                     await asyncio.sleep(backoff)
                     backoff = min(backoff * 2, MAX_BACKOFF_S)
-
-                    # Try to reconnect
-                    try:
-                        await self.disconnect()
-                        await self.connect()
-                    except Exception as reconnect_error:
-                        logger.warning(f"Reconnection failed: {reconnect_error}")
+                    await self.disconnect()  # the next attempt opens a new connection
 
         raise ConnectionError(f"Failed after {self._max_retries} attempts: {last_error}")
+
+    async def _send_in_session(self, message: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Send a message that belongs to the current episode.
+
+        Never retried: the episode lives and dies with its connection, and a step that
+        reached the server may already have counted.
+        """
+        if self._ws is None:
+            raise ConnectionError("No open session. Call reset() to start an episode.")
+        try:
+            return await self._send_and_receive(message)
+        except (OSError, asyncio.TimeoutError, WebSocketException) as e:
+            await self.disconnect()
+            raise ConnectionError(f"Connection lost, and the episode with it: {e}") from e
 
     async def reset(self, **kwargs: Any) -> StepResult[LogObservation]:
         """
@@ -234,7 +241,7 @@ class LogAnomalyEnvClient(EnvClient[LogAction, LogObservation, LogState]):
             "type": "step",
             "data": self._step_payload(action),
         }
-        response = await self._send_with_retry(message)
+        response = await self._send_in_session(message)
         return self._parse_result(response.get("data", {}))
 
     async def state(self) -> LogState:
@@ -245,7 +252,7 @@ class LogAnomalyEnvClient(EnvClient[LogAction, LogObservation, LogState]):
             LogState with current environment state
         """
         message = {"type": "state"}
-        response = await self._send_with_retry(message)
+        response = await self._send_in_session(message)
         state = self._parse_state(response.get("data", {}))
         self._current_state = state
         return state

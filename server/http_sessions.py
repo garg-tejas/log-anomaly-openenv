@@ -62,7 +62,10 @@ class HttpSessions:
         """Start an episode and return its first observation."""
         session = _Session()
         options["episode_id"] = options.get("episode_id") or str(uuid.uuid4())
-        observation = session.env.reset(**options)
+        try:
+            observation = session.env.reset(**options)
+        except ValueError as e:
+            raise HTTPException(422, str(e)) from None
         evicted = []
         with self._lock:
             evicted.append(self._sessions.pop(options["episode_id"], None))
@@ -103,7 +106,9 @@ def _parse_action(body: Dict[str, Any]) -> LogAction:
     try:
         return LogAction.model_validate(action)
     except ValidationError as e:
-        raise HTTPException(422, e.errors(include_url=False, include_context=False)) from None
+        raise HTTPException(
+            422, e.errors(include_url=False, include_context=False, include_input=False)
+        ) from None
 
 
 def install_routes(app: FastAPI) -> None:
@@ -126,7 +131,7 @@ def install_routes(app: FastAPI) -> None:
         """Run one action. Without an episode_id, the latest HTTP episode is used."""
         action = _parse_action(body)
         timeout_s = body.get("timeout_s")
-        if timeout_s is not None and (not isinstance(timeout_s, (int, float)) or timeout_s <= 0):
+        if timeout_s is not None and not (isinstance(timeout_s, (int, float)) and timeout_s > 0):
             raise HTTPException(422, "timeout_s must be a positive number")
         session = sessions.get(
             episode_id or (str(body["episode_id"]) if body.get("episode_id") else None)

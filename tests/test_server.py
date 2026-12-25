@@ -77,6 +77,19 @@ def test_bad_requests(http):
     assert http.post("/baseline", json={"policy": "nope"}).status_code == 422
     assert http.post("/baseline", json={"episodes": 10_000}).status_code == 422
 
+    assert http.post("/reset", json={"difficulty": "hrad"}).status_code == 422
+    assert http.post("/reset", json={"data_source": "loghub"}).status_code == 422
+
+
+def test_nan_is_rejected_and_costs_no_step(http):
+    http.post("/reset", json={})
+    for body in (
+        '{"action_type": "bash", "command": "ls", "timeout_s": NaN}',
+        '{"action_type": "submit", "confidence": NaN}',
+    ):
+        assert http.post("/step", content=body).status_code == 422
+    assert http.get("/state").json()["step_count"] == 0
+
 
 def test_tasks_and_baseline(http):
     assert set(http.get("/tasks").json()) == {"easy", "medium", "hard"}
@@ -90,15 +103,21 @@ def test_health_and_openapi(http):
     assert {"/reset", "/step", "/state", "/tasks", "/grade/{episode_id}", "/baseline"} <= set(paths)
 
 
-def test_websocket_client_sessions_are_isolated():
+@pytest.fixture
+def ws_url():
     server = uvicorn.Server(uvicorn.Config(app, port=8765, log_level="error"))
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
     while not server.started:
         time.sleep(0.05)
+    yield "http://127.0.0.1:8765"
+    server.should_exit = True
+    thread.join(timeout=10)
 
+
+def test_websocket_client_sessions_are_isolated(ws_url):
     async def play(seed):
-        async with LogAnomalyEnvClient(base_url="http://127.0.0.1:8765") as env:
+        async with LogAnomalyEnvClient(base_url=ws_url) as env:
             await env.reset(difficulty="hard", seed=seed)
             result = await env.step(LogAction(action_type="bash", command="head -1 log.txt"))
             return result.observation.command_output
@@ -106,12 +125,32 @@ def test_websocket_client_sessions_are_isolated():
     async def play_all():
         return await asyncio.gather(play(1), play(2), play(1))
 
-    try:
-        one, two, again = asyncio.run(play_all())
-        assert one == again != two
-    finally:
-        server.should_exit = True
-        thread.join(timeout=10)
+    one, two, again = asyncio.run(play_all())
+    assert one == again != two
+
+
+def test_lost_connection_ends_the_episode(ws_url):
+    """The client used to reconnect and carry on in a random easy episode."""
+
+    async def play():
+        look = LogAction(action_type="bash", command="wc -l log.txt")
+        async with LogAnomalyEnvClient(base_url=ws_url) as env:
+            with pytest.raises(RuntimeError, match="reset"):
+                await env.step(look)
+            await env.reset(difficulty="hard", seed=1)
+            await env._ws.close()
+            for _ in range(2):
+                with pytest.raises(ConnectionError):
+                    await env.step(look)
+            result = await env.reset(difficulty="hard", seed=1)
+            assert result.observation.task_difficulty == "hard"
+            await env._ws.close()
+            result = await env.reset(difficulty="medium", seed=1)  # a new episode may reconnect
+            assert result.observation.task_difficulty == "medium"
+            with pytest.raises(RuntimeError, match="Unknown difficulty"):
+                await env.reset(difficulty="hrad")
+
+    asyncio.run(play())
 
 
 def test_openenv_yaml_matches_the_code():

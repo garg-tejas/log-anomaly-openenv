@@ -17,7 +17,8 @@ import sys
 import tempfile
 import uuid
 from collections import OrderedDict
-from typing import Any, Optional, Dict, List, Tuple
+from enum import Enum
+from typing import Any, Dict, List, Optional, Tuple, Type, TypeVar
 
 # Add parent directory to path for imports
 _parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -49,6 +50,8 @@ from config import (
 # Set up logging for this module
 logger = get_logger(__name__)
 
+E = TypeVar("E", bound=Enum)
+
 from log_utils import (
     LogParser,
     AnomalyInjector,
@@ -72,6 +75,20 @@ from models import (
 from loghub_parser import LogHubFactory, LogHubSampler
 from server.registry import RESULTS
 from server.sandbox import SandboxResult, SandboxViolation, run_command
+
+
+def _parse_option(kind: Type[E], name: str, value: Any) -> E:
+    """
+    Look up an enum option, ignoring case.
+
+    Raises ValueError for an unknown value: playing some default instead would hand
+    back a score for a task nobody asked for.
+    """
+    wanted = str(getattr(value, "value", value)).lower()
+    for member in kind:
+        if member.value.lower() == wanted:
+            return member
+    raise ValueError(f"Unknown {name} '{value}'. Use one of: {', '.join(m.value for m in kind)}")
 
 
 def _strip_prefix(line: str) -> str:
@@ -234,8 +251,9 @@ class InvestigationEpisode:
 
         self.step_count += 1
 
-        # Check for timeout (max steps reached without submission)
-        if self.step_count >= self.MAX_STEPS and action.action_type != "submit":
+        # Check for timeout (max steps reached without a complete answer)
+        answered = action.action_type == "submit" and action.anomaly_type and action.component
+        if self.step_count >= self.MAX_STEPS and not answered:
             self.episode_reward = REWARD_TIMEOUT  # Timeout penalty (0.0)
             self.answer_submitted = True  # Mark as done
 
@@ -757,6 +775,9 @@ class LogAnomalyEnvironment(Environment):
 
         Returns:
             Initial observation
+
+        Raises:
+            ValueError: If an option has an unknown value
         """
         # Parse options from kwargs
         difficulty = kwargs.get("difficulty", "easy")
@@ -765,30 +786,14 @@ class LogAnomalyEnvironment(Environment):
         data_source = kwargs.get("data_source", "synthetic")
         log_source = kwargs.get("log_source")
 
-        # Parse enums
-        try:
-            difficulty_enum = DifficultyLevel(difficulty)
-        except ValueError:
-            difficulty_enum = DifficultyLevel.EASY
-
-        try:
-            mode_enum = EnvironmentMode(str(mode).lower())
-        except ValueError:
-            mode_enum = EnvironmentMode.EVAL
-
-        try:
-            data_source_enum = DataSource(str(data_source).lower())
-        except ValueError:
-            data_source_enum = DataSource.SYNTHETIC
-
+        difficulty_enum = _parse_option(DifficultyLevel, "difficulty", difficulty)
+        mode_enum = _parse_option(EnvironmentMode, "mode", mode)
+        data_source_enum = _parse_option(DataSource, "data_source", data_source)
         log_source_enum = None
-        if log_source:
-            try:
-                log_source_enum = next(
-                    s for s in LogSource if s.value.lower() == str(log_source).lower()
-                )
-            except StopIteration:
-                logger.warning("Unknown log source '%s', using synthetic logs", log_source)
+        if data_source_enum == DataSource.LOGHUB:
+            log_source_enum = _parse_option(LogSource, "log_source", log_source)
+        elif log_source:
+            raise ValueError("log_source needs data_source='loghub'")
 
         # Generate episode
         log_content, ground_truth = self._generate_episode(
@@ -798,6 +803,10 @@ class LogAnomalyEnvironment(Environment):
             data_source=data_source_enum,
             log_source=log_source_enum,
         )
+        # The LogHub file may be missing: report what the episode really contains
+        data_source_enum = DataSource(ground_truth["data_source"])
+        if data_source_enum == DataSource.SYNTHETIC:
+            log_source_enum = None
 
         # Create sandbox directory (dropping the previous episode's)
         self._remove_sandbox()
@@ -864,6 +873,8 @@ class LogAnomalyEnvironment(Environment):
             logs, parser = self._load_loghub_data(log_source, seed, num_lines)
         from_loghub = bool(logs)
         if not logs:
+            if log_source:
+                logger.warning("No LogHub file for %s, using synthetic logs", log_source.value)
             logs, _ = generate_synthetic_log(num_lines=num_lines, num_components=4, seed=seed)
 
         anomaly_type = rng.choice(config["allowed_anomaly_types"])
@@ -937,9 +948,12 @@ class LogAnomalyEnvironment(Environment):
         Returns:
             Observation after the step
         """
-        # Auto-reset if environment not initialized (supports stateless HTTP mode)
         if self.episode is None:
-            self.reset(**kwargs)
+            # Starting an episode here would move a client that lost its session into
+            # a different task without telling it.
+            raise RuntimeError("No episode is running. Call reset() first.")
+        if timeout_s is not None and not timeout_s > 0:  # also catches NaN
+            raise ValueError("timeout_s must be a positive number")
 
         # Handle legacy InvestigationAction format
         if isinstance(action, InvestigationAction):

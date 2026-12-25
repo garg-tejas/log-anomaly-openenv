@@ -28,7 +28,7 @@ LogHub's own lines are real and unlabelled here, so they can contain genuine err
 
 ## Fallback Behavior
 
-If LogHub files are not present, the environment automatically falls back to high-quality synthetic logs that simulate realistic anomaly patterns. This ensures the environment works out-of-the-box without requiring external data downloads.
+If the downloaded files are not present, the bundled samples are used. If no file exists for a source, the environment automatically falls back to high-quality synthetic logs that simulate realistic anomaly patterns. This ensures the environment works out-of-the-box without requiring external data downloads. The server logs a warning, and the episode reports `data_source: synthetic`.
 
 ## Data Source Selection
 
@@ -41,6 +41,8 @@ env.reset(difficulty="easy", data_source="synthetic")
 # Use LogHub HDFS logs (log_source: HDFS, BGL, OpenStack or Apache)
 env.reset(difficulty="easy", data_source="loghub", log_source="HDFS")
 ```
+
+LogHub mode needs a `log_source`; a missing or unknown one is an error.
 
 ## Licensing
 

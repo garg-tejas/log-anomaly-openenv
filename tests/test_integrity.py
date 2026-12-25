@@ -9,7 +9,7 @@ from datetime import datetime
 import pytest
 
 from baselines import run_baseline
-from config import DIFFICULTY_CONFIGS, parse_timestamp
+from config import DIFFICULTY_CONFIGS, MAX_STEPS, parse_timestamp
 from grader import InvestigationGrader
 from log_utils import AnomalyInjector, generate_synthetic_log
 from models import AnomalyType, LogAction, SubmitAnswer
@@ -136,6 +136,56 @@ def test_guessing_does_not_pay_but_investigating_does():
     for level in levels:
         assert blind[level]["mean"] < 0.25  # was up to 0.59
         assert reference[level]["mean"] > 0.9
+
+
+def test_incomplete_submits_cannot_outlast_the_step_limit(env):
+    """A submit without an answer used to be exempt from the step limit."""
+    env.reset(difficulty="easy", seed=1)
+    empty = LogAction(action_type="submit")
+    observations = [env.step(empty) for _ in range(MAX_STEPS)]
+    assert [o.done for o in observations] == [False] * (MAX_STEPS - 1) + [True]
+    assert submit_truth(env).reward == 0.0
+
+
+def test_a_complete_answer_on_the_last_step_counts(env):
+    env.reset(difficulty="easy", seed=1)
+    for i in range(MAX_STEPS - 1):
+        bash(env, f"head -{i + 1} log.txt")
+    assert submit_truth(env).reward > 0.8
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"difficulty": "hrad"},
+        {"mode": "evaluation"},
+        {"data_source": "real"},
+        {"data_source": "loghub"},
+        {"data_source": "loghub", "log_source": "HDSF"},
+        {"log_source": "HDFS"},
+    ],
+    ids=str,
+)
+def test_unknown_options_are_errors(env, options):
+    """They used to select an easy synthetic episode without saying so."""
+    with pytest.raises(ValueError):
+        env.reset(**options)
+
+
+def test_options_ignore_case(env):
+    assert env.reset(difficulty="HARD", seed=1).task_difficulty == "hard"
+
+
+def test_missing_loghub_file_is_reported_as_synthetic(env, monkeypatch):
+    monkeypatch.setattr(env, "_load_loghub_data", lambda *args: (None, None))
+    metadata = env.reset(data_source="loghub", log_source="HDFS").metadata
+    assert (metadata["data_source"], env.state.data_source) == ("synthetic", "synthetic")
+    assert metadata["log_source"] is None
+
+
+def test_step_needs_an_episode(env):
+    with pytest.raises(RuntimeError, match="reset"):
+        bash(env, "ls")
 
 
 # --- Episode generation -------------------------------------------------------

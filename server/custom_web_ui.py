@@ -67,6 +67,8 @@ def build_log_anomaly_tab(
         cmd = command.strip()
         if not cmd:
             return "", "Command is required.", "{}"
+        if web_manager.env.episode is None:
+            return "", "Reset an episode first.", "{}"
         observation = web_manager.env.step(web_manager.action_cls(action_type="bash", command=cmd))
         obs = _obs_to_dict(observation)
         state = web_manager.get_state()
@@ -84,6 +86,8 @@ def build_log_anomaly_tab(
         anomaly_type: str, component: str, start_time: str, end_time: str, confidence: float
     ) -> tuple[str, str, str]:
         """Submit a final answer and return graded result."""
+        if web_manager.env.episode is None:
+            return "", "Reset an episode first.", "{}"
         action = web_manager.action_cls(
             action_type="submit",
             anomaly_type=anomaly_type.strip(),

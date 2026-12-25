@@ -27,7 +27,7 @@ USER user
 ENV HOME=/home/user \
     PATH=/home/user/.local/bin:$PATH \
     PYTHONUNBUFFERED=1 \
-    LOG_LEVEL=INFO
+    LOG_ANOMALY_LOG_LEVEL=INFO
 
 WORKDIR $HOME/app
 
