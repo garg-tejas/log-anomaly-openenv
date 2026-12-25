@@ -21,7 +21,7 @@ A real-world OpenEnv environment for evaluating AI agents on log anomaly investi
 
 An agent gets a shell, a log file and 20 steps. It has to work out **what** broke, **which** service caused it and **when**, and it is graded on all three.
 
-- **A sandbox built for hostile input.** Model-written commands never reach a shell. They are parsed, checked against an option-level allowlist, then run in a process confined by the Linux kernel (Landlock), without root or containers. 65 escape attempts are in the test suite.
+- **A sandbox built for hostile input.** Model-written commands never reach a shell. They are parsed, checked against an option-level allowlist, then run in a process confined by the Linux kernel (Landlock), without root or containers. 72 escape attempts are in the test suite.
 - **Guessing does not pay.** A blind answer averages 0.14, a guess bracketed by the first and last log line 0.41, and solving the task from the log 1.00. All three are [measured](#scripted-baselines) over 300 episodes.
 - **Reproducible to the byte.** A seed gives the same log and the same answer on every machine.
 - **Ready for RL.** Concurrent WebSocket sessions, dense shaping rewards and a TRL/GRPO client with curriculum learning.

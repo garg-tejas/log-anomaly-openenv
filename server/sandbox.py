@@ -288,9 +288,10 @@ def _simple(short: str, long: Sequence[str] = (), max_files: Optional[int] = Non
     """Validator for programs whose operands are all input files."""
 
     def check(name: str, args: List[str], cwd: str) -> List[str]:
-        # `head -20 log.txt` is the historic spelling of `head -n 20 log.txt`.
-        view = [a for a in args if not (name in ("head", "tail") and re.fullmatch(r"-\d+", a))]
-        _, files = _options(name, view, short, long)
+        if name in ("head", "tail") and args and re.fullmatch(r"-\d+", args[0]):
+            # `head -20 log.txt` is the historic spelling of `head -n 20 log.txt`.
+            args = ["-n", args[0][1:], *args[1:]]
+        _, files = _options(name, args, short, long)
         if max_files is not None and len(files) > max_files:
             raise SandboxViolation(f"{name} cannot write to files: the sandbox is read-only")
         for f in files:
@@ -302,11 +303,10 @@ def _simple(short: str, long: Sequence[str] = (), max_files: Optional[int] = Non
 
 def _check_grep(name: str, args: List[str], cwd: str) -> List[str]:
     args = [a for a in args if not re.fullmatch(r"--colou?r(=\w*)?", a)]
-    view = [a for a in args if not re.fullmatch(r"-\d+", a)]
     opts, rest = _options(
         name,
-        view,
-        "EFGPe:f:iyvwxzcLlm:oqsbHhnTUZaIrRA:B:C:",
+        args,
+        "EFGPe:f:iyvwxzcLlm:oqsbHhnTUZaIrRA:B:C:0123456789",  # `-5` means `-C 5`
         "extended-regexp fixed-strings basic-regexp perl-regexp regexp= file= ignore-case "
         "invert-match word-regexp line-regexp count files-with-matches files-without-match "
         "max-count= only-matching quiet silent no-messages byte-offset with-filename no-filename "
@@ -442,7 +442,14 @@ def _check_tee(name: str, args: List[str], cwd: str) -> List[str]:
 
 
 def _check_date(name: str, args: List[str], cwd: str) -> List[str]:
-    view = [a for a in args if not re.fullmatch(r"-I\w*|--iso-8601(=\w+)?", a)]
+    # getopt cannot express the optional value of -I. Set those flags aside, unless the
+    # previous option consumes one as its value.
+    view = [
+        a
+        for previous, a in zip(["", *args], args)
+        if not re.fullmatch(r"-I\w*|--iso-8601(=\w+)?", a)
+        or re.fullmatch(r"-[uR]*d|--date|--rfc-3339", previous)
+    ]
     _, operands = _options(name, view, "d:uR", ["date=", "utc", "rfc-3339="])
     if any(not o.startswith("+") for o in operands):
         raise SandboxViolation("date may only format times, not set them")

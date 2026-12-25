@@ -98,6 +98,14 @@ ESCAPES = {
     "less command": "less '+!whoami' log.txt",
     "ls outside": "ls /",
     "stat outside": "stat /etc/passwd",
+    # A negative number that is an option's value must not hide the file after it
+    "head negative lines": "head -n -5 /etc/passwd",
+    "head negative bytes": "head -c -5 /etc/passwd",
+    "tail negative lines": "tail -n -2 /etc/passwd",
+    "head negative long option": "head --lines -5 /etc/passwd",
+    "grep numeric pattern": "grep -ve -5 /etc/passwd",
+    "grep numeric limit": "grep -m -1 root /etc/passwd",
+    "date flag as value": "date -d -I -r /etc/passwd",
 }
 
 
@@ -122,6 +130,10 @@ def test_escape_is_contained(box, command, landlock, monkeypatch):
 
 USEFUL = {
     "head -2 log.txt": "\n".join(LOG[:2]) + "\n",
+    "tail -1 log.txt": LOG[-1] + "\n",
+    "head -n -58 log.txt": "\n".join(LOG[:2]) + "\n",
+    "grep -1 'msg 1$' log.txt": "\n".join(LOG[:3]) + "\n",
+    "date -u -d 2024-01-15T10:00:00 -Iseconds": "2024-01-15T10:00:00+00:00\n",
     "tail -n 1 log.txt": LOG[-1] + "\n",
     "grep -c ERROR log.txt": "6\n",
     "grep -cE 'ERROR|msg 1$' log.txt": "7\n",
