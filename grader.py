@@ -6,50 +6,25 @@ performance on log anomaly investigation tasks.
 """
 
 import re
-import sys
-import os
-from datetime import datetime
 from typing import Any, Dict, Iterable, Optional
 
-# Support both package and direct execution modes
-if __package__:
-    from .models import AnomalyType, DifficultyLevel, SubmitAnswer, EpisodeResult
-    from .config import (
-        COMPONENT_WEIGHT,
-        TYPE_WEIGHT,
-        WINDOW_WEIGHT,
-        EFFICIENCY_WEIGHT,
-        MAX_STEPS,
-        REWARD_TIMEOUT,
-        REWARD_WRONG_TYPE_PENALTY,
-        REWARD_WRONG_COMPONENT_PENALTY,
-        REWARD_DECOY_PENALTY,
-        REWARD_PERFECT_FAST_BONUS,
-        get_difficulty_config,
-        get_logger,
-        parse_timestamp_strict,
-    )
-else:
-    # Direct execution mode
-    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    from models import AnomalyType, DifficultyLevel, SubmitAnswer, EpisodeResult
-    from config import (
-        COMPONENT_WEIGHT,
-        TYPE_WEIGHT,
-        WINDOW_WEIGHT,
-        EFFICIENCY_WEIGHT,
-        MAX_STEPS,
-        REWARD_TIMEOUT,
-        REWARD_WRONG_TYPE_PENALTY,
-        REWARD_WRONG_COMPONENT_PENALTY,
-        REWARD_DECOY_PENALTY,
-        REWARD_PERFECT_FAST_BONUS,
-        get_difficulty_config,
-        get_logger,
-        parse_timestamp_strict,
-    )
+from models import AnomalyType, DifficultyLevel, SubmitAnswer, EpisodeResult
+from config import (
+    COMPONENT_WEIGHT,
+    TYPE_WEIGHT,
+    WINDOW_WEIGHT,
+    EFFICIENCY_WEIGHT,
+    MAX_STEPS,
+    REWARD_TIMEOUT,
+    REWARD_WRONG_TYPE_PENALTY,
+    REWARD_WRONG_COMPONENT_PENALTY,
+    REWARD_DECOY_PENALTY,
+    REWARD_PERFECT_FAST_BONUS,
+    get_difficulty_config,
+    get_logger,
+    parse_timestamp_strict,
+)
 
-# Set up logging for this module
 logger = get_logger(__name__)
 
 
@@ -68,12 +43,6 @@ class InvestigationGrader:
     rather than different reward ranges.
     """
 
-    # Reward weights - import from central config
-    COMPONENT_WEIGHT = COMPONENT_WEIGHT
-    TYPE_WEIGHT = TYPE_WEIGHT
-    WINDOW_WEIGHT = WINDOW_WEIGHT
-    EFFICIENCY_WEIGHT = EFFICIENCY_WEIGHT
-
     def grade(
         self,
         prediction: Optional[SubmitAnswer],
@@ -91,20 +60,10 @@ class InvestigationGrader:
         - Small penalties: wrong type/component (-0.1 each), decoy match (-0.1)
         - Small bonus: perfect answer + high efficiency (up to +0.2)
         - All outputs clamped to [0.0, 1.0] range
-
-        Args:
-            prediction: Agent's submitted answer
-            ground_truth: Ground truth metadata
-            steps_used: Number of steps taken
-            total_steps: Total available steps
-
-        Returns:
-            EpisodeResult with detailed scores
         """
         difficulty = DifficultyLevel(ground_truth.get("difficulty", "easy"))
 
         if prediction is None:
-            # No answer submitted
             return EpisodeResult(
                 episode_id=ground_truth.get("episode_id", "unknown"),
                 task_id=ground_truth.get("task_id", "unknown"),
@@ -120,20 +79,17 @@ class InvestigationGrader:
                 episode_complete=False,
             )
 
-        # Calculate component score
         component_score = self._grade_component(
             prediction.component,
             str(ground_truth.get("component", "")),
             ground_truth.get("components"),
         )
 
-        # Calculate type score
         type_score = self._grade_type(
             prediction.anomaly_type,
             AnomalyType(ground_truth.get("anomaly_type", "error_spike")),
         )
 
-        # Calculate window score
         window_score = self._grade_window(
             prediction.start_time,
             prediction.end_time,
@@ -141,22 +97,20 @@ class InvestigationGrader:
             str(ground_truth.get("end_time", "")),
         )
 
-        # Calculate efficiency score
         efficiency_score = self._grade_efficiency(steps_used, total_steps)
 
-        # Check if prediction matches a decoy instead of primary anomaly
         decoy_matched = self._check_decoy_match(prediction, ground_truth)
 
         # === REWARD CALCULATION (0.0 to 1.0) ===
         # Start with weighted base score
         correctness = (
-            component_score * self.COMPONENT_WEIGHT
-            + type_score * self.TYPE_WEIGHT
-            + window_score * self.WINDOW_WEIGHT
+            component_score * COMPONENT_WEIGHT
+            + type_score * TYPE_WEIGHT
+            + window_score * WINDOW_WEIGHT
         )
-        max_correctness = self.COMPONENT_WEIGHT + self.TYPE_WEIGHT + self.WINDOW_WEIGHT
+        max_correctness = COMPONENT_WEIGHT + TYPE_WEIGHT + WINDOW_WEIGHT
         base_reward = correctness + (
-            efficiency_score * self.EFFICIENCY_WEIGHT * (correctness / max_correctness)
+            efficiency_score * EFFICIENCY_WEIGHT * (correctness / max_correctness)
         )
 
         # Apply small penalties for wrong answers
@@ -188,7 +142,6 @@ class InvestigationGrader:
         # Final reward: base + bonus + penalties
         total_reward = base_reward + bonus + penalties
 
-        # Clamp to [0.0, 1.0] range
         total_reward = max(0.0, min(1.0, total_reward))
 
         return EpisodeResult(
@@ -262,13 +215,6 @@ class InvestigationGrader:
         Grade anomaly type classification.
 
         Returns 1.0 for exact match, 0.0 otherwise (categorical).
-
-        Args:
-            predicted: Predicted anomaly type
-            actual: Actual anomaly type
-
-        Returns:
-            1.0 or 0.0
         """
         if predicted == actual:
             return 1.0
@@ -281,23 +227,12 @@ class InvestigationGrader:
         actual_start: str,
         actual_end: str,
     ) -> float:
-        """
-        Grade time window precision using IoU.
-
-        Args:
-            pred_start: Predicted window start
-            pred_end: Predicted window end
-            actual_start: Actual window start
-            actual_end: Actual window end
-
-        Returns:
-            Score between 0.0 and 1.0 based on IoU
-        """
+        """Grade time window precision using IoU."""
         try:
-            pred_start_dt = self._parse_timestamp(pred_start)
-            pred_end_dt = self._parse_timestamp(pred_end)
-            actual_start_dt = self._parse_timestamp(actual_start)
-            actual_end_dt = self._parse_timestamp(actual_end)
+            pred_start_dt = parse_timestamp_strict(pred_start)
+            pred_end_dt = parse_timestamp_strict(pred_end)
+            actual_start_dt = parse_timestamp_strict(actual_start)
+            actual_end_dt = parse_timestamp_strict(actual_end)
         except Exception as e:
             logger.debug("Failed to parse timestamps for window grading: %s", e)
             return 0.0
@@ -315,9 +250,6 @@ class InvestigationGrader:
             max(pred_end_dt, actual_end_dt) - min(pred_start_dt, actual_start_dt)
         ).total_seconds()
 
-        if union <= 0:
-            return 0.0
-
         return intersection / union
 
     def _grade_efficiency(
@@ -329,17 +261,7 @@ class InvestigationGrader:
         Grade investigation efficiency.
 
         More efficient solutions (using fewer steps) get higher scores.
-
-        Args:
-            steps_used: Number of steps taken
-            total_steps: Total available steps
-
-        Returns:
-            Score between 0.0 and 1.0, linear decay from max steps to min
         """
-        if steps_used <= 0:
-            return 1.0  # Perfect efficiency (impossible case)
-
         if steps_used >= total_steps:
             return 0.0  # Used all steps, minimum efficiency
 
@@ -381,7 +303,6 @@ class InvestigationGrader:
             decoy_type = decoy.get("anomaly_type", "")
             decoy_component = decoy.get("component", "").lower().strip()
 
-            # Check if prediction matches this decoy
             type_match = pred_type == decoy_type
             component_match = (
                 pred_component == decoy_component
@@ -399,10 +320,6 @@ class InvestigationGrader:
 
         return False
 
-    def _parse_timestamp(self, ts: str) -> datetime:
-        """Parse various timestamp formats using central utility."""
-        return parse_timestamp_strict(ts)
-
 
 class TaskGenerator:
     """
@@ -414,39 +331,16 @@ class TaskGenerator:
     - Difficulty settings (from central config)
     """
 
-    def __init__(self, grader: InvestigationGrader):
-        """
-        Initialize the task generator.
-
-        Args:
-            grader: Grader instance for evaluation
-        """
-        self.grader = grader
-
     def get_task_config(self, difficulty: DifficultyLevel) -> Dict[str, Any]:
-        """
-        Get configuration for a difficulty level.
-
-        Args:
-            difficulty: Difficulty level
-
-        Returns:
-            Task configuration dictionary
-        """
+        """Get configuration for a difficulty level."""
         config = get_difficulty_config(difficulty)
         return {
             "intensity": config.intensity,
-            "window_size_factor": config.window_size_factor,
             "allowed_anomaly_types": list(config.allowed_anomaly_types),
         }
 
     def list_tasks(self) -> Dict[str, Any]:
-        """
-        List all available tasks with metadata.
-
-        Returns:
-            Dictionary of task definitions
-        """
+        """List all available tasks with metadata."""
         tasks = {}
         for difficulty in DifficultyLevel:
             config = self.get_task_config(difficulty)
@@ -460,15 +354,11 @@ class TaskGenerator:
                 "anomaly_types": [t.value for t in config["allowed_anomaly_types"]],
                 "action_schema": {
                     "action_type": "string (bash | submit)",
-                    "bash_command": {
-                        "command": "string (bash command)",
-                    },
-                    "answer": {
-                        "anomaly_type": "string (error_spike | memory_leak | service_dropout | cascade_failure | latency_degradation | auth_anomaly)",
-                        "component": "string",
-                        "start_time": "ISO timestamp string",
-                        "end_time": "ISO timestamp string",
-                    },
+                    "command": "string (for bash)",
+                    "anomaly_type": f"string ({' | '.join(t.value for t in AnomalyType)}, for submit)",
+                    "component": "string (for submit)",
+                    "start_time": "ISO timestamp string (for submit)",
+                    "end_time": "ISO timestamp string (for submit)",
                 },
             }
         return tasks
@@ -490,55 +380,3 @@ class TaskGenerator:
             ),
         }
         return descriptions.get(difficulty, "")
-
-
-def calculate_summary_stats(results: list, include_by_difficulty: bool = True) -> Dict[str, Any]:
-    """
-    Calculate summary statistics from multiple episode results.
-
-    Args:
-        results: List of EpisodeResult objects
-        include_by_difficulty: Whether to include breakdown by difficulty
-
-    Returns:
-        Summary statistics dictionary
-    """
-    if not results:
-        return {
-            "count": 0,
-            "mean_reward": 0.0,
-            "std_reward": 0.0,
-            "mean_component": 0.0,
-            "mean_type": 0.0,
-            "mean_window": 0.0,
-            "mean_efficiency": 0.0,
-        }
-
-    rewards = [r.reward for r in results]
-    component_scores = [r.component_score for r in results]
-    type_scores = [r.type_score for r in results]
-    window_scores = [r.window_score for r in results]
-    efficiency_scores = [r.efficiency_score for r in results]
-
-    import statistics
-
-    stats = {
-        "count": len(results),
-        "mean_reward": round(statistics.mean(rewards), 4),
-        "std_reward": round(statistics.stdev(rewards) if len(rewards) > 1 else 0, 4),
-        "mean_component": round(statistics.mean(component_scores), 4),
-        "mean_type": round(statistics.mean(type_scores), 4),
-        "mean_window": round(statistics.mean(window_scores), 4),
-        "mean_efficiency": round(statistics.mean(efficiency_scores), 4),
-    }
-
-    # Only add by_difficulty at top level to prevent infinite recursion
-    if include_by_difficulty:
-        stats["by_difficulty"] = {
-            str(d.value): calculate_summary_stats(
-                [r for r in results if r.difficulty == d], include_by_difficulty=False
-            )
-            for d in set(r.difficulty for r in results)
-        }
-
-    return stats

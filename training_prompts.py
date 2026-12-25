@@ -22,18 +22,6 @@ class TrainingPrompt:
     user: str
     difficulty: str
 
-    def to_messages(self) -> List[Dict[str, str]]:
-        """Convert to message format for chat models."""
-        return [
-            {"role": "system", "content": self.system},
-            {"role": "user", "content": self.user},
-        ]
-
-    def to_user_only(self) -> List[Dict[str, str]]:
-        """Convert to user-only format (system embedded in user message)."""
-        combined = f"{self.system}\n\n---\n\n{self.user}"
-        return [{"role": "user", "content": combined}]
-
 
 # =============================================================================
 # System Prompts
@@ -180,36 +168,6 @@ TRAINING_PROMPTS = {
 }
 
 
-def get_prompt(difficulty: str) -> TrainingPrompt:
-    """
-    Get the training prompt for a difficulty level.
-
-    Args:
-        difficulty: One of "easy", "medium", "hard"
-
-    Returns:
-        TrainingPrompt for the specified difficulty
-    """
-    return TRAINING_PROMPTS.get(difficulty, TRAINING_PROMPTS["easy"])
-
-
-def get_prompt_messages(difficulty: str, include_system: bool = True) -> List[Dict[str, str]]:
-    """
-    Get prompt messages ready for dataset creation.
-
-    Args:
-        difficulty: One of "easy", "medium", "hard"
-        include_system: Whether to include system message separately
-
-    Returns:
-        List of message dicts for chat format
-    """
-    prompt = get_prompt(difficulty)
-    if include_system:
-        return prompt.to_messages()
-    return prompt.to_user_only()
-
-
 # =============================================================================
 # Variations for Dataset Diversity
 # =============================================================================
@@ -333,8 +291,6 @@ def create_curriculum_dataset_dict(num_samples: int = 300) -> Dict[str, List]:
 __all__ = [
     "TrainingPrompt",
     "TRAINING_PROMPTS",
-    "get_prompt",
-    "get_prompt_messages",
     "get_diverse_prompts",
     "create_training_dataset_dict",
     "create_curriculum_dataset_dict",

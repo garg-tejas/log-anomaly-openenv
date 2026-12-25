@@ -4,8 +4,8 @@ import re
 
 import pytest
 
-from loghub_parser import LogHubFactory
-from models import LogAction
+from loghub_parser import LogHubFactory, LogHubSampler
+from models import LogAction, LogSource
 from server.log_anomaly_environment import LogAnomalyEnvironment
 
 SOURCES = ["HDFS", "BGL", "OpenStack", "Apache"]
@@ -33,6 +33,23 @@ def test_real_format_round_trips(source):
 def test_bgl_alert_label_is_hidden():
     line = LogHubFactory.get_parser("BGL").parse_line(LOGHUB_LINES["BGL"])
     assert line.raw_line.startswith("- ")
+
+
+def test_long_file_is_sampled_at_a_seeded_position(tmp_path, monkeypatch):
+    """Episodes shorter than the file always used its first lines."""
+    (tmp_path / "hdfs_sample.log").write_text(
+        "".join(f"081109 20{i // 60:02d}{i % 60:02d} 1 INFO dfs.X: {i}\n" for i in range(900))
+    )
+    monkeypatch.setattr("loghub_parser.DATA_DIR", str(tmp_path))
+    sampler = LogHubSampler()
+    starts = set()
+    for seed in range(5):
+        lines, _ = sampler.sample(LogSource.HDFS, 500, seed)
+        numbers = [int(line.message) for line in lines]
+        assert numbers == list(range(numbers[0], numbers[0] + 500))
+        assert sampler.sample(LogSource.HDFS, 500, seed)[0] == lines
+        starts.add(numbers[0])
+    assert len(starts) > 1
 
 
 @pytest.mark.parametrize("source", SOURCES)

@@ -758,7 +758,6 @@ def _runner() -> None:
 
     binaries = _binaries()
     executor = _Executor(cwd, binaries)
-    "".encode("utf-8", "replace").decode("utf-8", "replace")
     abi = _apply_landlock(cwd, list(binaries.values())) if request["landlock"] else 0
     if request["require_landlock"] and not abi:
         result = {"error": "Landlock is required but this kernel does not provide it"}

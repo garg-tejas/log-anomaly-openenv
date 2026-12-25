@@ -22,17 +22,11 @@ Usage with TRL:
 
 from __future__ import annotations
 
-import os
-import sys
 from typing import List, Optional
-
-# Add parent directory to path for imports
-_parent_dir = os.path.dirname(os.path.abspath(__file__))
-if _parent_dir not in sys.path:
-    sys.path.insert(0, _parent_dir)
 
 from models import LogAction, LogObservation, AnomalyType
 from config import get_logger
+from server.log_anomaly_environment import LogAnomalyEnvironment
 
 logger = get_logger(__name__)
 
@@ -72,14 +66,10 @@ class LogAnomalyTrainingEnv:
 
     def __init__(self):
         """Initialize the training environment."""
-        # Lazy import to avoid circular dependencies
-        from server.log_anomaly_environment import LogAnomalyEnvironment
-
         self._env = LogAnomalyEnvironment()
         self.reward: float = 0.0
         self.done: bool = False
         self.difficulty: str = "easy"
-        self._last_observation: Optional[LogObservation] = None
         self._step_count: int = 0
 
     def reset(self, difficulty: str = "easy", seed: Optional[int] = None, **kwargs) -> str:
@@ -103,14 +93,12 @@ class LogAnomalyTrainingEnv:
         self.difficulty = difficulty
         self._step_count = 0
 
-        # Reset the underlying environment
         obs = self._env.reset(
             difficulty=difficulty,
             seed=seed,
             mode="training",  # Enable full feedback
             **kwargs,
         )
-        self._last_observation = obs
 
         return self._format_initial_observation(obs)
 
@@ -142,10 +130,8 @@ class LogAnomalyTrainingEnv:
 
         self._step_count += 1
 
-        # Execute the command
         action = LogAction(action_type="bash", command=command)
         result = self._env.step(action)
-        self._last_observation = result
 
         # Check if episode ended (ran out of steps without submitting)
         if result.done:
@@ -212,7 +198,6 @@ class LogAnomalyTrainingEnv:
 
         self._step_count += 1
 
-        # Submit the answer
         action = LogAction(
             action_type="submit",
             anomaly_type=anomaly_type,
@@ -222,7 +207,6 @@ class LogAnomalyTrainingEnv:
             confidence=confidence,
         )
         result = self._env.step(action)
-        self._last_observation = result
 
         # Episode ends after submission
         self.done = True
@@ -400,7 +384,6 @@ class CurriculumLogAnomalyEnv(LogAnomalyTrainingEnv):
         return super().reset(difficulty=difficulty, seed=seed, **kwargs)
 
 
-# Convenience function for creating reward function
 def create_reward_func():
     """
     Create a reward function compatible with TRL's GRPOTrainer.
@@ -423,7 +406,6 @@ def create_reward_func():
     return reward_func
 
 
-# Export main classes
 __all__ = [
     "LogAnomalyTrainingEnv",
     "CurriculumLogAnomalyEnv",

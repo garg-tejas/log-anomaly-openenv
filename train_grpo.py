@@ -44,11 +44,8 @@ Requirements:
 import argparse
 import logging
 import os
-import sys
-from typing import List
 
-# Add parent directory to path
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from training_client import CurriculumLogAnomalyEnv, LogAnomalyTrainingEnv, create_reward_func
 
 logging.basicConfig(
     level=logging.INFO,
@@ -204,41 +201,6 @@ def create_dataset(num_samples: int, difficulty: str):
     return Dataset.from_dict(data)
 
 
-def create_environment_factory(use_curriculum: bool = False):
-    """Create the appropriate environment factory."""
-    if use_curriculum:
-        from training_client import CurriculumLogAnomalyEnv
-
-        return CurriculumLogAnomalyEnv
-    else:
-        from training_client import LogAnomalyTrainingEnv
-
-        return LogAnomalyTrainingEnv
-
-
-def create_reward_function():
-    """Create the reward function for GRPO."""
-    from training_client import LogAnomalyTrainingEnv
-
-    def reward_func(environments: List[LogAnomalyTrainingEnv], **kwargs) -> List[float]:
-        """Extract rewards from environment instances."""
-        rewards = []
-        for env in environments:
-            reward = env.reward
-            # Log curriculum stats if available
-            if hasattr(env, "curriculum_stats"):
-                stats = env.curriculum_stats
-                logger.debug(
-                    f"Curriculum: ep={stats['episode_count']}, "
-                    f"diff={stats['current_difficulty']}, "
-                    f"success_rate={stats['success_rate']:.2f}"
-                )
-            rewards.append(reward)
-        return rewards
-
-    return reward_func
-
-
 def main():
     """Main training function."""
     args = parse_args()
@@ -253,7 +215,6 @@ def main():
     logger.info(f"vLLM mode: {args.vllm_mode if not args.no_vllm else 'disabled'}")
     logger.info("=" * 60)
 
-    # Import TRL components
     try:
         from trl import GRPOConfig, GRPOTrainer
     except ImportError as e:
@@ -263,7 +224,6 @@ def main():
         )
         raise SystemExit(1) from e
 
-    # Create dataset
     logger.info("Creating training dataset...")
     # A dataset difficulty column overrides the environment's own choice, so
     # curriculum mode needs the "auto" dataset or the curriculum never advances.
@@ -271,12 +231,8 @@ def main():
     dataset = create_dataset(args.num_samples, "curriculum" if use_curriculum else args.difficulty)
     logger.info(f"Dataset size: {len(dataset)} samples")
 
-    # Create environment factory
-    env_factory = create_environment_factory(use_curriculum)
+    env_factory = CurriculumLogAnomalyEnv if use_curriculum else LogAnomalyTrainingEnv
     logger.info(f"Environment factory: {env_factory.__name__}")
-
-    # Create reward function
-    reward_func = create_reward_function()
 
     # Configure training
     config_kwargs = {
@@ -311,23 +267,20 @@ def main():
 
     config = GRPOConfig(**config_kwargs)
 
-    # Create trainer
     logger.info("Initializing GRPOTrainer...")
     trainer = GRPOTrainer(
         model=args.model,
         train_dataset=dataset,
-        reward_funcs=reward_func,
+        reward_funcs=create_reward_func(),
         args=config,
         environment_factory=env_factory,
     )
 
-    # Train!
     logger.info("Starting training...")
     try:
         trainer.train()
         logger.info("Training complete!")
 
-        # Save final model
         final_path = os.path.join(args.output_dir, "final")
         trainer.save_model(final_path)
         logger.info(f"Final model saved to: {final_path}")
@@ -337,10 +290,6 @@ def main():
         interrupt_path = os.path.join(args.output_dir, "interrupted")
         trainer.save_model(interrupt_path)
         logger.info(f"Interrupted model saved to: {interrupt_path}")
-
-    except Exception as e:
-        logger.error(f"Training failed: {e}")
-        raise
 
 
 if __name__ == "__main__":

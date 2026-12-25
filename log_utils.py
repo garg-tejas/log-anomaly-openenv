@@ -1,213 +1,12 @@
 """
-Log Parsing and Anomaly Injection Utilities.
-
-This module provides log parsing for various log formats and anomaly injection
-capabilities for creating synthetic training data.
+Synthetic log generation and anomaly injection.
 """
 
-import json
-import re
 import random
-import sys
-import os
 from datetime import datetime, timedelta
 from typing import List, Dict, Tuple, Optional, Any
-from dataclasses import dataclass
 
-# Support both package and direct execution modes
-if __package__:
-    from .models import AnomalyType, LogLine
-    from .config import get_logger
-else:
-    # Direct execution mode
-    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    from models import AnomalyType, LogLine
-    from config import get_logger
-
-# Set up logging for this module
-logger = get_logger(__name__)
-
-
-@dataclass
-class ParsedLog:
-    """Container for parsed log data."""
-
-    lines: List[LogLine]
-    start_time: datetime
-    end_time: datetime
-    components: List[str]
-    severities: List[str]
-
-
-class LogParser:
-    """Parser for various log formats."""
-
-    # Common log format patterns
-    PATTERNS = {
-        "hdfs": r"(?P<timestamp>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z?)\s+(?P<severity>BLOCK\w*|INFO|WARN|ERROR|FATAL)\s+(?P<component>\w+)\s+(?P<message>.*)",
-        "apache": r'(?P<ip>[\d.]+)\s+-\s+-\s+\[(?P<timestamp>[^\]]+)\]\s+"(?P<request>[^"]+)"\s+(?P<status>\d{3})\s+(?P<size>\d+|-)',
-        "syslog": r"(?P<timestamp>\w+\s+\d+\s+\d{2}:\d{2}:\d{2})\s+(?P<host>\S+)\s+(?P<component>\S+)\[(?P<pid>\d+)\]:\s+(?P<message>.*)",
-        "json": r"\{.*\}",
-    }
-
-    def __init__(self, log_format: str = "hdfs"):
-        """
-        Initialize the parser.
-
-        Args:
-            log_format: Format of logs ("hdfs", "apache", "syslog", "json")
-        """
-        self.log_format = log_format
-
-    def parse_line(self, line: str, line_number: int = 0) -> Optional[LogLine]:
-        """
-        Parse a single log line.
-
-        Args:
-            line: Raw log line
-            line_number: Line number for ordering
-
-        Returns:
-            Parsed LogLine or None if parsing fails
-        """
-        line = line.strip()
-        if not line:
-            return None
-
-        try:
-            if self.log_format == "hdfs":
-                return self._parse_hdfs(line)
-            elif self.log_format == "apache":
-                return self._parse_apache(line)
-            elif self.log_format == "syslog":
-                return self._parse_syslog(line)
-            elif self.log_format == "json":
-                return self._parse_json(line)
-            else:
-                return self._parse_generic(line)
-        except Exception as e:
-            logger.debug("Failed to parse line with format '%s': %s", self.log_format, e)
-            return self._parse_generic(line)
-
-    def _parse_hdfs(self, line: str) -> LogLine:
-        """Parse HDFS-style log format."""
-        pattern = r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+Z?)\s+(BLOCK\w*|INFO|WARN|ERROR|FATAL)\s+(\w+)\s+(.*)"
-        match = re.match(pattern, line)
-        if match:
-            return LogLine(
-                timestamp=match.group(1),
-                severity=match.group(2),
-                component=match.group(3),
-                message=match.group(4),
-                raw_line=line,
-            )
-        return self._parse_generic(line)
-
-    def _parse_apache(self, line: str) -> LogLine:
-        """Parse Apache-style log format."""
-        pattern = r'([\d.]+)\s+-\s+-\s+\[([^\]]+)\]\s+"([^"]+)"\s+(\d{3})\s+(\d+|-)'
-        match = re.match(pattern, line)
-        if match:
-            timestamp = datetime.strptime(match.group(2), "%d/%b/%Y:%H:%M:%S %z")
-            return LogLine(
-                timestamp=timestamp.isoformat(),
-                severity="INFO" if int(match.group(4)) < 400 else "ERROR",
-                component=f"apache_{match.group(4)}",
-                message=match.group(3),
-                raw_line=line,
-            )
-        return self._parse_generic(line)
-
-    def _parse_syslog(self, line: str) -> LogLine:
-        """Parse syslog-style format."""
-        pattern = r"(\w+\s+\d+\s+\d{2}:\d{2}:\d{2})\s+(\S+)\s+(\S+)\[(\d+)\]:\s+(.*)"
-        match = re.match(pattern, line)
-        if match:
-            return LogLine(
-                timestamp=match.group(1),
-                severity="INFO",
-                component=match.group(3),
-                message=match.group(5),
-                raw_line=line,
-            )
-        return self._parse_generic(line)
-
-    def _parse_json(self, line: str) -> LogLine:
-        """Parse JSON log format."""
-
-        try:
-            data = json.loads(line)
-            return LogLine(
-                timestamp=data.get("timestamp", datetime.now().isoformat()),
-                severity=data.get("level", "INFO").upper(),
-                component=data.get("component", data.get("logger", "unknown")),
-                message=data.get("message", ""),
-                raw_line=line,
-            )
-        except (json.JSONDecodeError, KeyError, TypeError):
-            return self._parse_generic(line)
-
-    def _parse_generic(self, line: str) -> LogLine:
-        """Parse generic log format as fallback."""
-        # Try to extract common elements
-        severity = "INFO"
-        if "ERROR" in line:
-            severity = "ERROR"
-        elif "WARN" in line:
-            severity = "WARN"
-        elif "FATAL" in line:
-            severity = "FATAL"
-        elif "DEBUG" in line:
-            severity = "DEBUG"
-
-        # Try to extract timestamp
-        timestamp_match = re.search(r"\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}", line)
-        timestamp = timestamp_match.group(0) if timestamp_match else datetime.now().isoformat()
-
-        # Try to extract component
-        component_match = re.search(r"\[([\w\.]+)\]", line)
-        component = component_match.group(1) if component_match else "unknown"
-
-        return LogLine(
-            timestamp=timestamp,
-            severity=severity,
-            component=component,
-            message=line,
-            raw_line=line,
-        )
-
-    def parse_file(self, filepath: str) -> ParsedLog:
-        """
-        Parse an entire log file.
-
-        Args:
-            filepath: Path to the log file
-
-        Returns:
-            ParsedLog containing all parsed lines
-        """
-        lines = []
-        timestamps = []
-
-        with open(filepath, "r", encoding="utf-8", errors="replace") as f:
-            for i, line in enumerate(f):
-                parsed = self.parse_line(line, i)
-                if parsed:
-                    lines.append(parsed)
-                    try:
-                        timestamps.append(
-                            datetime.fromisoformat(parsed.timestamp.replace("Z", "+00:00"))
-                        )
-                    except (ValueError, TypeError) as e:
-                        logger.debug("Failed to parse timestamp '%s': %s", parsed.timestamp, e)
-
-        return ParsedLog(
-            lines=lines,
-            start_time=min(timestamps) if timestamps else datetime.now(),
-            end_time=max(timestamps) if timestamps else datetime.now(),
-            components=sorted({line.component for line in lines}),
-            severities=sorted({line.severity for line in lines}),
-        )
+from models import AnomalyType, LogLine
 
 
 class AnomalyInjector:
@@ -299,9 +98,6 @@ class AnomalyInjector:
         self, logs: List[LogLine], intensity: float
     ) -> Tuple[List[LogLine], Dict[str, Any]]:
         """Inject error spike anomaly."""
-        if not logs:
-            return logs, {}
-
         target_component = self.rng.choice(self._components(logs) or ["component_a"])
 
         # Define time window (somewhere in the middle 60% of logs)
@@ -332,9 +128,6 @@ class AnomalyInjector:
         self, logs: List[LogLine], intensity: float
     ) -> Tuple[List[LogLine], Dict[str, Any]]:
         """Inject memory leak anomaly."""
-        if not logs:
-            return logs, {}
-
         components = self._components(logs) or ["jvm"]
         target_component = self.rng.choice(
             [
@@ -374,9 +167,6 @@ class AnomalyInjector:
 
         Raises ValueError if no component logs often enough for a gap to be visible.
         """
-        if not logs:
-            return logs, {}
-
         by_component = {
             c: [i for i, line in enumerate(logs) if line.component == c]
             for c in self._components(logs)
@@ -442,9 +232,6 @@ class AnomalyInjector:
         Inject cascade failure anomaly - service A fails, causing B and C to fail in sequence.
         This is the hardest anomaly type requiring multi-hop reasoning.
         """
-        if not logs:
-            return logs, {}
-
         components = self._components(logs)
         if len(components) < 3:
             components = ["service_a", "service_b", "service_c"]
@@ -520,9 +307,6 @@ class AnomalyInjector:
         Inject latency degradation anomaly - gradually increasing response times.
         Requires correlating timing patterns across the log.
         """
-        if not logs:
-            return logs, {}
-
         target_component = self.rng.choice(self._components(logs) or ["api_gateway"])
 
         start_idx, end_idx = self._random_window(len(logs), 0.25, 0.6)
@@ -569,9 +353,6 @@ class AnomalyInjector:
         Inject authentication anomaly - repeated failed login attempts.
         Requires identifying patterns in auth logs.
         """
-        if not logs:
-            return logs, {}
-
         # Prefer a component that sounds like it handles logins, if there is one
         components = self._components(logs) or ["auth_service"]
         auth_component = self.rng.choice(
@@ -662,7 +443,6 @@ class AnomalyInjector:
             # No decoys, just inject primary
             return self.inject(logs, primary_anomaly, intensity, seed)
 
-        # Get available components
         components = self._components(logs)
         if len(components) < 2:
             components = [f"service_{chr(97 + i)}" for i in range(4)]
@@ -671,7 +451,6 @@ class AnomalyInjector:
         all_types = list(AnomalyType)
         decoy_types = [t for t in all_types if t != primary_anomaly]
 
-        # First, inject the primary anomaly
         modified_logs, primary_ground_truth = self.inject(logs, primary_anomaly, intensity, seed)
 
         # Track decoy info for grading
@@ -694,39 +473,20 @@ class AnomalyInjector:
             # Inject decoy (we use a separate seed to get different windows)
             decoy_seed = seed + i + 100 if seed is not None else None
 
-            # Temporarily modify the logs to inject decoy
-            # We need to inject into different time windows
-            try:
-                modified_logs, decoy_gt = self._inject_decoy(
-                    modified_logs,
-                    decoy_type,
-                    decoy_component,
-                    decoy_intensity,
-                    decoy_seed,
-                    primary_ground_truth,
-                )
-
-                decoys.append(
-                    {
-                        "anomaly_type": decoy_type.value,
-                        "component": decoy_gt.get("component", decoy_component),
-                        "start_time": decoy_gt.get("start_time", ""),
-                        "end_time": decoy_gt.get("end_time", ""),
-                        "intensity": decoy_intensity,
-                        "is_decoy": True,
-                    }
-                )
-            except Exception as e:
-                logger.debug("Failed to inject decoy %d: %s", i, e)
-                continue
+            modified_logs, decoy_gt = self._inject_decoy(
+                modified_logs,
+                decoy_type,
+                decoy_component,
+                decoy_intensity,
+                decoy_seed,
+                primary_ground_truth,
+            )
+            decoys.append(decoy_gt)
 
             # Remove used type from pool to avoid duplicate decoy types
             decoy_types = [t for t in decoy_types if t != decoy_type]
 
-        # Add decoy info to ground truth
         primary_ground_truth["decoys"] = decoys
-        primary_ground_truth["num_decoys"] = len(decoys)
-        primary_ground_truth["has_hidden_state"] = len(decoys) > 0
 
         return modified_logs, primary_ground_truth
 
@@ -742,16 +502,7 @@ class AnomalyInjector:
         """
         Inject a decoy anomaly avoiding the primary anomaly's time window.
 
-        Args:
-            logs: Current log lines
-            decoy_type: Type of decoy to inject
-            target_component: Component for the decoy
-            intensity: Decoy intensity (should be lower than primary)
-            seed: Random seed
-            primary_gt: Primary ground truth (to avoid overlapping windows)
-
-        Returns:
-            Tuple of (modified logs, decoy ground truth)
+        The intensity should be lower than the primary's.
         """
         if seed is not None:
             self.rng = random.Random(seed)
@@ -806,17 +557,7 @@ def generate_synthetic_log(
     num_components: int = 5,
     seed: Optional[int] = None,
 ) -> Tuple[List[LogLine], Dict[str, Any]]:
-    """
-    Generate synthetic log data with ground truth.
-
-    Args:
-        num_lines: Number of log lines to generate
-        num_components: Number of distinct components
-        seed: Random seed
-
-    Returns:
-        Tuple of (generated logs, metadata)
-    """
+    """Generate synthetic log data with ground truth."""
     rng = random.Random(seed)
 
     components = [f"service_{chr(97 + i)}" for i in range(num_components)]

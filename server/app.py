@@ -38,10 +38,8 @@ logger = get_logger(__name__)
 # Server Configuration
 # =============================================================================
 
-# Enable concurrent sessions for GRPO training
 # TRL's GRPOTrainer opens N WebSocket connections (one per generation)
 # This should be >= gradient_accumulation_steps * per_device_batch_size
-SUPPORTS_CONCURRENT_SESSIONS: bool = True
 MAX_CONCURRENT_ENVS: int = int(os.getenv("LOG_ANOMALY_MAX_CONCURRENT_ENVS", "64"))
 WEB_INTERFACE_ENABLED: bool = os.getenv("ENABLE_WEB_INTERFACE", "false").lower() in (
     "true",
@@ -51,26 +49,12 @@ WEB_INTERFACE_ENABLED: bool = os.getenv("ENABLE_WEB_INTERFACE", "false").lower()
 
 
 # =============================================================================
-# Environment Factory
-# =============================================================================
-
-
-def create_environment() -> LogAnomalyEnvironment:
-    """
-    Factory function to create environment instances.
-
-    This is called by OpenEnv for each new session/connection.
-    """
-    return LogAnomalyEnvironment()
-
-
-# =============================================================================
 # Application Setup
 # =============================================================================
 
 # Create the app using OpenEnv's create_app (adds WebSocket /ws endpoint)
 app = create_app(
-    create_environment,
+    LogAnomalyEnvironment,
     LogAction,
     LogObservation,
     env_name="log_anomaly_env",

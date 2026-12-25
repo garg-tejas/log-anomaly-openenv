@@ -42,7 +42,7 @@ env.reset(difficulty="easy", data_source="synthetic")
 env.reset(difficulty="easy", data_source="loghub", log_source="HDFS")
 ```
 
-LogHub mode needs a `log_source`; a missing or unknown one is an error.
+Each episode uses a stretch of the file at a position chosen by the seed. LogHub mode needs a `log_source`; a missing or unknown one is an error.
 
 ## Licensing
 

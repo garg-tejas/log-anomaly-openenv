@@ -84,7 +84,8 @@ def test_eval_mode_never_returns_the_answer(env):
 
 def test_final_reward_is_paid_once(env):
     env.reset(difficulty="easy", seed=1)
-    assert submit_truth(env).reward == 1.0
+    final = submit_truth(env)
+    assert (final.reward, final.answer_submitted) == (1.0, True)
     assert submit_truth(env).reward == 0.0
     assert bash(env, "head -1 log.txt").reward == 0.0
 
@@ -177,7 +178,7 @@ def test_options_ignore_case(env):
 
 
 def test_missing_loghub_file_is_reported_as_synthetic(env, monkeypatch):
-    monkeypatch.setattr(env, "_load_loghub_data", lambda *args: (None, None))
+    monkeypatch.setattr("loghub_parser.DATA_DIR", "/nonexistent")
     metadata = env.reset(data_source="loghub", log_source="HDFS").metadata
     assert (metadata["data_source"], env.state.data_source) == ("synthetic", "synthetic")
     assert metadata["log_source"] is None
@@ -273,6 +274,12 @@ def test_injected_log_is_ordered_and_truth_is_visible(kind, seed):
         ]
         assert truth["start_time"] in evidence
         assert truth["end_time"] in evidence
+
+
+def test_memory_leak_records_its_peak():
+    logs, _ = generate_synthetic_log(num_lines=100, seed=123)
+    _, truth = AnomalyInjector(seed=123).inject(logs, AnomalyType.MEMORY_LEAK)
+    assert truth["peak_memory"] > 500
 
 
 def test_window_position_varies():

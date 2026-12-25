@@ -400,11 +400,9 @@ async def run_episode(
     success = False
     llm_failed = env_failed = False
 
-    # Log start
     log_start(task=task_name, env=BENCHMARK, model=model_name)
 
     try:
-        # Reset environment (async)
         seed = BASELINE_SEED + episode_num
         result = await env.reset(difficulty=difficulty, seed=seed)
         obs = result.observation
@@ -438,17 +436,14 @@ async def run_episode(
                     fallback_cmds = [
                         "grep ERROR log.txt | awk '{print $3}' | sort | uniq -c | sort -rn",
                         "grep ERROR log.txt | head -10",
-                        "grep -iE 'cascade|latency|memory' log.txt | head -15",
                     ]
-                    action = LogAction(action_type="bash", command=fallback_cmds[min(step - 1, 2)])
+                    action = LogAction(action_type="bash", command=fallback_cmds[step - 1])
 
-            # Build action string for logging
             if action.action_type == "bash":
                 action_str = f"bash({action.command})"
             else:
                 action_str = f"submit({action.anomaly_type},{action.component})"
 
-            # Execute action (async)
             result = await env.step(action)
             obs = result.observation
             done = result.done or obs.answer_submitted or obs.steps_remaining <= 0
@@ -458,7 +453,6 @@ async def run_episode(
             rewards.append(reward)
             steps_taken = step
 
-            # Update history
             if action.action_type == "bash":
                 command_history.append(
                     {
@@ -470,7 +464,6 @@ async def run_episode(
             # OpenEnv drops observation metadata on the wire; stderr carries the error
             step_error = " ".join(obs.stderr.split())[:200] or None
 
-            # Log step
             log_step(
                 step=step,
                 action=action_str,
@@ -488,7 +481,6 @@ async def run_episode(
         success = score >= SUCCESS_SCORE_THRESHOLD
 
     except Exception as e:
-        # Log error case
         score = 0.0
         success = False
         if not rewards:
@@ -499,7 +491,6 @@ async def run_episode(
         log_step(step=steps_taken + 1, action="error", reward=0.0, done=True, error=error)
 
     finally:
-        # Always log end
         log_end(success=success, steps=steps_taken, score=score, rewards=rewards)
 
     return {
@@ -570,10 +561,8 @@ async def main() -> None:
     else:
         env = LogAnomalyEnvClient(base_url=args.url)
 
-    # Create agent
     agent = ReactAgent(model=model, max_steps=MAX_STEPS, base_url=API_BASE_URL, assist=args.assist)
 
-    # Determine task list
     if args.mode == "single":
         if args.difficulty == "all":
             parser.error("--mode single requires --difficulty easy|medium|hard")
@@ -586,7 +575,6 @@ async def main() -> None:
             difficulties = [args.difficulty]
         episodes_per_difficulty = max(args.episodes, 1)
 
-    # Run episodes
     results: List[Dict[str, Any]] = []
 
     try:

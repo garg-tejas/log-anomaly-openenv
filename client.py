@@ -20,19 +20,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
-import sys
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
 from openenv.core.env_client import EnvClient
 from openenv.core.client_types import StepResult
 from websockets.exceptions import WebSocketException
-
-# Add models to path
-_parent_dir = os.path.dirname(os.path.abspath(__file__))
-if _parent_dir not in sys.path:
-    sys.path.insert(0, _parent_dir)
 
 from models import LogAction, LogObservation, LogState
 
@@ -85,35 +78,17 @@ class LogAnomalyEnvClient(EnvClient[LogAction, LogObservation, LogState]):
             **kwargs,
         )
         self._max_retries = max_retries
-        self._current_state: Optional[LogState] = None
 
     def _step_payload(self, action: LogAction) -> Dict[str, Any]:
-        """
-        Convert LogAction to JSON payload for the server.
-
-        Args:
-            action: The LogAction to convert
-
-        Returns:
-            Dictionary ready to be sent as JSON
-        """
+        """Convert LogAction to JSON payload for the server."""
         # Use model_dump to serialize, excluding None values for cleaner payload
         return action.model_dump(exclude_none=True)
 
     def _parse_result(self, payload: Dict[str, Any]) -> StepResult[LogObservation]:
-        """
-        Parse server response into StepResult[LogObservation].
-
-        Args:
-            payload: JSON response from server
-
-        Returns:
-            StepResult containing observation, reward, and done status
-        """
+        """Parse server response into StepResult[LogObservation]."""
         # Server returns: {"observation": {...}, "reward": float, "done": bool}
         obs_data = payload.get("observation", payload)
 
-        # Build LogObservation from response data
         observation = LogObservation(
             command_output=obs_data.get("command_output", ""),
             stderr=obs_data.get("stderr", ""),
@@ -134,15 +109,7 @@ class LogAnomalyEnvClient(EnvClient[LogAction, LogObservation, LogState]):
         )
 
     def _parse_state(self, payload: Dict[str, Any]) -> LogState:
-        """
-        Parse state response from server.
-
-        Args:
-            payload: JSON response from state endpoint
-
-        Returns:
-            LogState object
-        """
+        """Parse state response from server."""
         return LogState(
             episode_id=payload.get("episode_id"),
             step_count=payload.get("step_count", 0),
@@ -216,15 +183,7 @@ class LogAnomalyEnvClient(EnvClient[LogAction, LogObservation, LogState]):
             "data": kwargs,
         }
         response = await self._send_with_retry(message)
-        result = self._parse_result(response.get("data", {}))
-
-        # Store state for get_result() compatibility
-        self._current_state = LogState(
-            episode_id=kwargs.get("episode_id"),
-            step_count=0,
-        )
-
-        return result
+        return self._parse_result(response.get("data", {}))
 
     async def step(self, action: LogAction, **kwargs: Any) -> StepResult[LogObservation]:
         """
@@ -245,21 +204,10 @@ class LogAnomalyEnvClient(EnvClient[LogAction, LogObservation, LogState]):
         return self._parse_result(response.get("data", {}))
 
     async def state(self) -> LogState:
-        """
-        Get the current environment state from the server.
-
-        Returns:
-            LogState with current environment state
-        """
+        """Get the current environment state from the server."""
         message = {"type": "state"}
         response = await self._send_in_session(message)
-        state = self._parse_state(response.get("data", {}))
-        self._current_state = state
-        return state
-
-
-# Alias for backward compatibility
-LogAnomalyEnv = LogAnomalyEnvClient
+        return self._parse_state(response.get("data", {}))
 
 
 @dataclass
@@ -281,27 +229,15 @@ class LocalEnvWrapper:
 
     async def reset(self, **kwargs: Any) -> StepResult[LogObservation]:
         """Reset the local environment."""
-        result = self._env.reset(**kwargs)
-        return self._convert_result(result)
+        return self._step_result(self._env.reset(**kwargs))
 
     async def step(self, action: LogAction, **kwargs: Any) -> StepResult[LogObservation]:
         """Execute action in local environment."""
-        result = self._env.step(action)
-        return self._convert_result(result)
+        return self._step_result(self._env.step(action))
 
     async def state(self) -> LogState:
         """Get current state from local environment."""
-        state = self._env.state
-        return LogState(
-            episode_id=getattr(state, "episode_id", None),
-            step_count=getattr(state, "step_count", 0),
-            log_file_path=getattr(state, "log_file_path", None),
-            task_id=getattr(state, "task_id", None),
-            mode=getattr(state, "mode", "eval"),
-            data_source=getattr(state, "data_source", "synthetic"),
-            log_source=getattr(state, "log_source", None),
-            last_exit_code=getattr(state, "last_exit_code", 0),
-        )
+        return self._env.state.model_copy()
 
     async def close(self) -> None:
         """Close the local environment."""
@@ -315,71 +251,13 @@ class LocalEnvWrapper:
         """Exit async context manager."""
         await self.close()
 
-    def _convert_result(self, result: Any) -> StepResult[LogObservation]:
-        """Convert local env result to StepResult."""
-        # Handle different result types
-        if isinstance(result, dict):
-            obs_data = result.get("observation", result)
-            reward = result.get("reward", 0.0)
-            done = result.get("done", False)
-        elif hasattr(result, "model_dump"):
-            data = result.model_dump()
-            obs_data = data
-            reward = data.get("reward", 0.0)
-            done = data.get("done", data.get("answer_submitted", False))
-        else:
-            obs_data = result
-            reward = getattr(result, "reward", 0.0) or 0.0
-            done = getattr(result, "done", False) or getattr(result, "answer_submitted", False)
-
-        # Build observation
-        if isinstance(obs_data, dict):
-            observation = LogObservation(
-                command_output=obs_data.get("command_output", ""),
-                stderr=obs_data.get("stderr", ""),
-                exit_code=obs_data.get("exit_code", 0),
-                steps_remaining=obs_data.get("steps_remaining", 20),
-                total_steps=obs_data.get("total_steps", 20),
-                answer_submitted=obs_data.get("answer_submitted", False),
-                task_difficulty=obs_data.get("task_difficulty", "easy"),
-                done=done,
-                reward=reward,
-                metadata=obs_data.get("metadata", {}),
-            )
-        else:
-            observation = LogObservation(
-                command_output=getattr(obs_data, "command_output", ""),
-                stderr=getattr(obs_data, "stderr", ""),
-                exit_code=getattr(obs_data, "exit_code", 0),
-                steps_remaining=getattr(obs_data, "steps_remaining", 20),
-                total_steps=getattr(obs_data, "total_steps", 20),
-                answer_submitted=getattr(obs_data, "answer_submitted", False),
-                task_difficulty=str(getattr(obs_data, "task_difficulty", "easy")),
-                done=done,
-                reward=reward,
-                metadata=getattr(obs_data, "metadata", {}),
-            )
-
-        return StepResult(
-            observation=observation,
-            reward=reward,
-            done=done,
-        )
-
-    def get_result(self):
-        """Get episode result from local environment."""
-        return self._env.get_result()
-
-    @property
-    def state_sync(self):
-        """Get state synchronously (for compatibility)."""
-        return self._env.state
+    @staticmethod
+    def _step_result(observation: LogObservation) -> StepResult[LogObservation]:
+        return StepResult(observation=observation, reward=observation.reward, done=observation.done)
 
 
-# Export main classes
 __all__ = [
     "LogAnomalyEnvClient",
-    "LogAnomalyEnv",
     "LocalEnvWrapper",
     "LogAction",
     "LogObservation",

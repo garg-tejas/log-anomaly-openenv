@@ -13,22 +13,13 @@ import os
 import random
 import re
 import shutil
-import sys
 import tempfile
 import uuid
-from collections import OrderedDict
 from enum import Enum
 from typing import Any, Dict, List, Optional, Tuple, Type, TypeVar
 
-# Add parent directory to path for imports
-_parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if _parent_dir not in sys.path:
-    sys.path.insert(0, _parent_dir)
-
-# Import OpenEnv base classes
 from openenv.core.env_server.interfaces import Environment
 
-# Import central config
 from config import (
     MAX_STEPS,
     OUTPUT_TRUNCATION,
@@ -47,22 +38,16 @@ from config import (
     parse_timestamp,
 )
 
-# Set up logging for this module
 logger = get_logger(__name__)
 
 E = TypeVar("E", bound=Enum)
 
-from log_utils import (
-    LogParser,
-    AnomalyInjector,
-    generate_synthetic_log,
-)
+from log_utils import AnomalyInjector, generate_synthetic_log
 from grader import InvestigationGrader, TaskGenerator
 from models import (
     LogAction,
     LogObservation,
     LogState,
-    InvestigationAction,
     DifficultyLevel,
     AnomalyType,
     SubmitAnswer,
@@ -72,7 +57,7 @@ from models import (
     DataSource,
     LogSource,
 )
-from loghub_parser import LogHubFactory, LogHubSampler
+from loghub_parser import LogHubSampler
 from server.registry import RESULTS
 from server.sandbox import SandboxResult, SandboxViolation, run_command
 
@@ -99,11 +84,6 @@ def _strip_prefix(line: str) -> str:
 class InvestigationEpisode:
     """Manages a single investigation episode."""
 
-    # Use central config values (exposed as class attributes for backwards compat)
-    MAX_STEPS = MAX_STEPS
-    OUTPUT_TRUNCATION = OUTPUT_TRUNCATION
-    ALLOWED_COMMANDS = ALLOWED_COMMANDS
-
     def __init__(
         self,
         episode_id: str,
@@ -115,19 +95,7 @@ class InvestigationEpisode:
         data_source: DataSource = DataSource.SYNTHETIC,
         log_source: Optional[LogSource] = None,
     ):
-        """
-        Initialize an investigation episode.
-
-        Args:
-            episode_id: Unique episode identifier
-            difficulty: Task difficulty level
-            log_content: Log lines for this episode
-            ground_truth: Ground truth metadata
-            sandbox_dir: Directory for sandboxed execution
-            mode: Environment operating mode (training/eval)
-            data_source: Source of log data (synthetic/loghub)
-            log_source: Specific LogHub source if applicable
-        """
+        """Initialize an investigation episode."""
         self.episode_id = episode_id
         self.difficulty = difficulty
         self.log_lines = log_content
@@ -153,10 +121,8 @@ class InvestigationEpisode:
             "window_progress": 0.0,
         }
 
-        # Initialize grader
         self.grader = InvestigationGrader()
 
-        # Write log file
         self._write_log_file()
 
     def _write_log_file(self) -> None:
@@ -166,27 +132,8 @@ class InvestigationEpisode:
             for line in self.log_lines:
                 f.write(line.raw_line + "\n")
 
-    def reset(self) -> LogObservation:
-        """
-        Reset the episode state.
-
-        Returns:
-            Initial observation with mode-appropriate hints only.
-        """
-        self.step_count = 0
-        self.command_history = []
-        self.answer_submitted = False
-        self.predicted_answer = None
-        self.episode_reward = 0.0
-        self._potential_prev = 0.0
-        self._seen_commands = set()
-        self._evidence_state = {
-            "component_progress": 0.0,
-            "type_progress": 0.0,
-            "window_progress": 0.0,
-        }
-
-        # Build metadata with mode-appropriate hints
+    def initial_observation(self) -> LogObservation:
+        """What the agent sees before its first step, with mode-appropriate hints only."""
         metadata = {
             "log_file": "log.txt",
             "log_lines": len(self.log_lines),
@@ -203,8 +150,8 @@ class InvestigationEpisode:
             command_output="Environment ready. Use bash commands to investigate log.txt",
             stderr="",
             exit_code=0,
-            steps_remaining=self.MAX_STEPS,
-            total_steps=self.MAX_STEPS,
+            steps_remaining=MAX_STEPS,
+            total_steps=MAX_STEPS,
             answer_submitted=False,
             task_difficulty=self.difficulty.value,
             done=False,
@@ -239,7 +186,7 @@ class InvestigationEpisode:
                 stderr="",
                 exit_code=1,
                 steps_remaining=0,
-                total_steps=self.MAX_STEPS,
+                total_steps=MAX_STEPS,
                 answer_submitted=True,
                 task_difficulty=self.difficulty.value,
                 done=True,
@@ -253,7 +200,7 @@ class InvestigationEpisode:
 
         # Check for timeout (max steps reached without a complete answer)
         answered = action.action_type == "submit" and action.anomaly_type and action.component
-        if self.step_count >= self.MAX_STEPS and not answered:
+        if self.step_count >= MAX_STEPS and not answered:
             self.episode_reward = REWARD_TIMEOUT  # Timeout penalty (0.0)
             self.answer_submitted = True  # Mark as done
 
@@ -262,7 +209,7 @@ class InvestigationEpisode:
                 stderr="Episode ended without submission",
                 exit_code=1,
                 steps_remaining=0,
-                total_steps=self.MAX_STEPS,
+                total_steps=MAX_STEPS,
                 answer_submitted=True,
                 task_difficulty=self.difficulty.value,
                 done=True,
@@ -282,8 +229,8 @@ class InvestigationEpisode:
                 command_output=f"Unknown action type: {action.action_type}",
                 stderr="Use action_type='bash' or 'submit'",
                 exit_code=1,
-                steps_remaining=self.MAX_STEPS - self.step_count,
-                total_steps=self.MAX_STEPS,
+                steps_remaining=MAX_STEPS - self.step_count,
+                total_steps=MAX_STEPS,
                 answer_submitted=False,
                 task_difficulty=self.difficulty.value,
                 done=False,
@@ -298,8 +245,8 @@ class InvestigationEpisode:
                 command_output="Submit action requires: anomaly_type, component, start_time, end_time",
                 stderr="Missing required fields",
                 exit_code=1,
-                steps_remaining=self.MAX_STEPS - self.step_count,
-                total_steps=self.MAX_STEPS,
+                steps_remaining=MAX_STEPS - self.step_count,
+                total_steps=MAX_STEPS,
                 answer_submitted=False,
                 task_difficulty=self.difficulty.value,
                 done=False,
@@ -326,7 +273,7 @@ class InvestigationEpisode:
                 stderr=f"Valid types: {[t.value for t in AnomalyType]}",
                 exit_code=1,
                 steps_remaining=0,
-                total_steps=self.MAX_STEPS,
+                total_steps=MAX_STEPS,
                 answer_submitted=True,
                 task_difficulty=self.difficulty.value,
                 done=True,
@@ -339,47 +286,33 @@ class InvestigationEpisode:
             prediction=answer,
             ground_truth=self.ground_truth,
             steps_used=self.step_count,
-            total_steps=self.MAX_STEPS,
+            total_steps=MAX_STEPS,
         )
         self.episode_reward = result.reward
 
-        # Format feedback based on mode
-        if self.mode == EnvironmentMode.TRAINING:
-            feedback = self._format_answer_feedback(result, show_ground_truth=True)
-            metadata = {
-                "episode_complete": True,
-                "scores": {
-                    "component": result.component_score,
-                    "type": result.type_score,
-                    "window": result.window_score,
-                    "efficiency": result.efficiency_score,
-                },
-                "ground_truth": {
-                    "anomaly_type": result.ground_truth.get("anomaly_type"),
-                    "component": result.ground_truth.get("component"),
-                    "start_time": result.ground_truth.get("start_time"),
-                    "end_time": result.ground_truth.get("end_time"),
-                },
-            }
+        reveal = self.mode == EnvironmentMode.TRAINING
+        feedback = self._format_answer_feedback(result, show_ground_truth=reveal)
+        metadata: Dict[str, Any] = {
+            "episode_complete": True,
+            "scores": {
+                "component": result.component_score,
+                "type": result.type_score,
+                "window": result.window_score,
+                "efficiency": result.efficiency_score,
+            },
+        }
+        if reveal:
+            answer_keys = ("anomaly_type", "component", "start_time", "end_time")
+            metadata["ground_truth"] = {key: result.ground_truth.get(key) for key in answer_keys}
         else:
-            feedback = self._format_answer_feedback(result, show_ground_truth=False)
-            metadata = {
-                "episode_complete": True,
-                "scores": {
-                    "component": result.component_score,
-                    "type": result.type_score,
-                    "window": result.window_score,
-                    "efficiency": result.efficiency_score,
-                },
-                "note": "Ground truth withheld in EVAL mode",
-            }
+            metadata["note"] = "Ground truth withheld in EVAL mode"
 
         return LogObservation(
             command_output=feedback,
             stderr="",
             exit_code=0,
             steps_remaining=0,
-            total_steps=self.MAX_STEPS,
+            total_steps=MAX_STEPS,
             answer_submitted=True,
             task_difficulty=self.difficulty.value,
             done=True,
@@ -402,7 +335,6 @@ class InvestigationEpisode:
         Returns:
             Normalized command string
         """
-        # Strip whitespace
         cmd = command.strip()
 
         # Normalize 'cat file | head' patterns
@@ -414,7 +346,6 @@ class InvestigationEpisode:
             args = match.group(3).strip()
             # Rewrite as: next_cmd args file_path
             cmd = f"{next_cmd} {args} {file_path}".strip()
-            # Clean up multiple spaces
             cmd = re.sub(r"\s+", " ", cmd)
 
         return cmd
@@ -444,8 +375,8 @@ class InvestigationEpisode:
                 command_output=f"BLOCKED: You've run this exact command {repeat_count + 1} times. Try a different approach.",
                 stderr="Repeated command blocked",
                 exit_code=1,
-                steps_remaining=self.MAX_STEPS - self.step_count,
-                total_steps=self.MAX_STEPS,
+                steps_remaining=MAX_STEPS - self.step_count,
+                total_steps=MAX_STEPS,
                 answer_submitted=False,
                 task_difficulty=self.difficulty.value,
                 done=False,
@@ -458,8 +389,6 @@ class InvestigationEpisode:
                     "shaping": shaping,
                 },
             )
-
-        # No penalty for first repeat - let grader handle efficiency scoring
 
         # Validate and execute
         try:
@@ -485,8 +414,8 @@ class InvestigationEpisode:
                 command_output=f"Error: {error_msg}",
                 stderr=error_msg,
                 exit_code=1,
-                steps_remaining=self.MAX_STEPS - self.step_count,
-                total_steps=self.MAX_STEPS,
+                steps_remaining=MAX_STEPS - self.step_count,
+                total_steps=MAX_STEPS,
                 answer_submitted=False,
                 task_difficulty=self.difficulty.value,
                 done=False,
@@ -523,15 +452,15 @@ class InvestigationEpisode:
             command_output=stdout,
             stderr=stderr,
             exit_code=result.exit_code,
-            steps_remaining=self.MAX_STEPS - self.step_count,
-            total_steps=self.MAX_STEPS,
+            steps_remaining=MAX_STEPS - self.step_count,
+            total_steps=MAX_STEPS,
             answer_submitted=False,
             task_difficulty=self.difficulty.value,
             done=False,
             reward=step_reward,
             metadata={
                 "command": command,
-                "output_truncated": result.total_chars > self.OUTPUT_TRUNCATION,
+                "output_truncated": result.total_chars > OUTPUT_TRUNCATION,
                 "command_history": self.command_history,  # Full history for prompt building
                 "shaping": shaping,
                 "landlock_abi": result.landlock_abi,
@@ -545,13 +474,13 @@ class InvestigationEpisode:
                 command,
                 cwd=self.sandbox_dir,
                 timeout=timeout,
-                max_output=self.OUTPUT_TRUNCATION,
-                allowed=self.ALLOWED_COMMANDS,
+                max_output=OUTPUT_TRUNCATION,
+                allowed=ALLOWED_COMMANDS,
             )
         except OSError as e:
             logger.error("Sandbox failed to start: %s", e)
             return SandboxResult(stderr=f"Execution error: {e}", exit_code=125)
-        if result.total_chars > self.OUTPUT_TRUNCATION:
+        if result.total_chars > OUTPUT_TRUNCATION:
             result.stdout += f"\n... [truncated, total {result.total_chars} chars]"
         return result
 
@@ -714,7 +643,7 @@ class InvestigationEpisode:
             prediction=self.predicted_answer,
             ground_truth=self.ground_truth,
             steps_used=self.step_count,
-            total_steps=self.MAX_STEPS,
+            total_steps=MAX_STEPS,
         )
 
 
@@ -737,27 +666,11 @@ class LogAnomalyEnvironment(Environment):
     def __init__(self):
         """Initialize the environment."""
         self.episode: Optional[InvestigationEpisode] = None
-        self._state = LogState(
-            episode_id="",
-            step_count=0,
-            log_file_path=None,
-            task_id=None,
-            mode="eval",
-            data_source="synthetic",
-            log_source=None,
-        )
+        self._state = LogState(episode_id="")
         self._temp_dir: Optional[str] = None
 
-        # Initialize components
-        self.parser = LogParser()
-        self.injector = AnomalyInjector()
-        self.grader = InvestigationGrader()
-        self.task_generator = TaskGenerator(self.grader)
+        self.task_generator = TaskGenerator()
         self.loghub_sampler = LogHubSampler()
-
-        # Episode storage with size limit
-        self.episodes: "OrderedDict[str, InvestigationEpisode]" = OrderedDict()
-        self.MAX_EPISODES = 100
 
     def reset(
         self,
@@ -779,7 +692,6 @@ class LogAnomalyEnvironment(Environment):
         Raises:
             ValueError: If an option has an unknown value
         """
-        # Parse options from kwargs
         difficulty = kwargs.get("difficulty", "easy")
         task_id = kwargs.get("task_id")
         mode = kwargs.get("mode", "eval")
@@ -795,7 +707,6 @@ class LogAnomalyEnvironment(Environment):
         elif log_source:
             raise ValueError("log_source needs data_source='loghub'")
 
-        # Generate episode
         log_content, ground_truth = self._generate_episode(
             difficulty=difficulty_enum,
             seed=seed,
@@ -814,7 +725,6 @@ class LogAnomalyEnvironment(Environment):
         ep_id = episode_id or str(uuid.uuid4())
         ground_truth["episode_id"] = ep_id
 
-        # Create episode
         self.episode = InvestigationEpisode(
             episode_id=ep_id,
             difficulty=difficulty_enum,
@@ -826,7 +736,6 @@ class LogAnomalyEnvironment(Environment):
             log_source=log_source_enum,
         )
 
-        # Update state
         self._state = LogState(
             episode_id=ep_id,
             step_count=0,
@@ -837,14 +746,9 @@ class LogAnomalyEnvironment(Environment):
             log_source=log_source_enum.value if log_source_enum else None,
         )
 
-        # Store episode
-        self.episodes[ep_id] = self.episode
-        self.episodes.move_to_end(ep_id)
         RESULTS.start(ep_id)
-        if len(self.episodes) > self.MAX_EPISODES:
-            self.episodes.popitem(last=False)
 
-        return self.episode.reset()
+        return self.episode.initial_observation()
 
     def _generate_episode(
         self,
@@ -860,17 +764,17 @@ class LogAnomalyEnvironment(Environment):
         # A private generator: the global one is shared by every concurrent session,
         # so using it would make a seeded episode depend on what else is running.
         rng = random.Random(seed)
-        self.injector = AnomalyInjector(seed=seed)
+        injector = AnomalyInjector(seed=seed)
 
         config = self.task_generator.get_task_config(difficulty)
         difficulty_config = get_difficulty_config(difficulty)
         num_lines = difficulty_config.num_lines
-        num_decoys = difficulty_config.num_decoys  # Get decoy count from config
+        num_decoys = difficulty_config.num_decoys
 
         logs: Optional[List[LogLine]] = None
         parser = None
         if data_source == DataSource.LOGHUB and log_source:
-            logs, parser = self._load_loghub_data(log_source, seed, num_lines)
+            logs, parser = self.loghub_sampler.sample(log_source, num_lines, seed)
         from_loghub = bool(logs)
         if not logs:
             if log_source:
@@ -880,7 +784,7 @@ class LogAnomalyEnvironment(Environment):
         anomaly_type = rng.choice(config["allowed_anomaly_types"])
 
         def inject(kind: AnomalyType) -> Tuple[List[LogLine], Dict[str, Any]]:
-            return self.injector.inject_with_decoys(
+            return injector.inject_with_decoys(
                 logs=logs,
                 primary_anomaly=kind,
                 num_decoys=num_decoys,
@@ -915,22 +819,6 @@ class LogAnomalyEnvironment(Environment):
         )
         return modified_logs, ground_truth
 
-    def _load_loghub_data(
-        self, log_source: LogSource, seed: Optional[int], max_lines: int
-    ) -> Tuple[Optional[List[LogLine]], Optional[Any]]:
-        """Load LogHub data: the downloaded dataset if present, else the bundled sample."""
-        data_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
-        name = log_source.value.lower()
-        for path in (
-            os.path.join(data_dir, "loghub", f"{name}_2k.log"),
-            os.path.join(data_dir, f"{name}_sample.log"),
-        ):
-            if os.path.exists(path):
-                parser = LogHubFactory.get_parser(log_source.value, seed=seed)
-                logs, _ = parser.parse_file(path, max_lines=max_lines)
-                return logs, parser
-        return None, None
-
     def step(
         self,
         action: LogAction,
@@ -955,16 +843,10 @@ class LogAnomalyEnvironment(Environment):
         if timeout_s is not None and not timeout_s > 0:  # also catches NaN
             raise ValueError("timeout_s must be a positive number")
 
-        # Handle legacy InvestigationAction format
-        if isinstance(action, InvestigationAction):
-            action = action.to_log_action()
-
-        # Execute step
         observation = self.episode.step(action, timeout_s)
         if observation.done:
             RESULTS.finish(self.episode.episode_id, self.episode.get_result(), self.episode.mode)
 
-        # Update state
         self._state.step_count = self.episode.step_count
         self._state.last_exit_code = observation.exit_code
 
@@ -974,26 +856,6 @@ class LogAnomalyEnvironment(Environment):
     def state(self) -> LogState:
         """Get current environment state."""
         return self._state
-
-    def get_result(self, episode_id: Optional[str] = None) -> EpisodeResult:
-        """Get the result for an episode."""
-        if episode_id:
-            episode = self.episodes.get(episode_id)
-        else:
-            episode = self.episode
-
-        if episode is None:
-            raise ValueError("Episode not found")
-
-        return episode.get_result()
-
-    def list_tasks(self) -> Dict[str, Any]:
-        """List all available tasks."""
-        return self.task_generator.list_tasks()
-
-    def grade(self, episode_id: str) -> EpisodeResult:
-        """Grade an episode."""
-        return self.get_result(episode_id)
 
     def close(self) -> None:
         """Clean up resources."""

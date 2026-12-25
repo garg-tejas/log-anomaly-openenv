@@ -10,20 +10,7 @@ from __future__ import annotations
 import json
 from typing import Any, Dict
 
-
-def _obs_to_dict(observation: Any) -> Dict[str, Any]:
-    """Best-effort observation serialization for UI display."""
-    if hasattr(observation, "model_dump"):
-        return observation.model_dump()
-    if isinstance(observation, dict):
-        return observation
-    return {
-        "command_output": str(getattr(observation, "command_output", "")),
-        "reward": getattr(observation, "reward", None),
-        "done": getattr(observation, "done", False),
-        "steps_remaining": getattr(observation, "steps_remaining", None),
-        "task_difficulty": str(getattr(observation, "task_difficulty", "easy")),
-    }
+from models import LogObservation
 
 
 def build_log_anomaly_tab(
@@ -39,6 +26,12 @@ def build_log_anomaly_tab(
 
     del action_fields, is_chat_env, title, quick_start_md  # Not needed in this tab.
 
+    def show(observation: LogObservation, *fields: str) -> tuple[str, str, str]:
+        """Format an observation as (status line, output, state)."""
+        status = " ".join(f"{name}={getattr(observation, name)}" for name in (*fields, "done"))
+        state = json.dumps(web_manager.get_state(), indent=2, sort_keys=True)
+        return status, observation.command_output, state
+
     def reset_episode(difficulty: str, seed_text: str) -> tuple[str, str, str]:
         """Reset episode with difficulty/seed controls."""
         reset_kwargs: Dict[str, Any] = {"difficulty": difficulty}
@@ -49,18 +42,7 @@ def build_log_anomaly_tab(
             except ValueError:
                 return "", "Invalid seed. Provide an integer or leave blank.", "{}"
 
-        observation = web_manager.env.reset(**reset_kwargs)
-        obs = _obs_to_dict(observation)
-        state = web_manager.get_state()
-        summary = (
-            f"difficulty={obs.get('task_difficulty')} "
-            f"steps_remaining={obs.get('steps_remaining')} done={obs.get('done')}"
-        )
-        return (
-            summary,
-            str(obs.get("command_output", "")),
-            json.dumps(state, indent=2, sort_keys=True),
-        )
+        return show(web_manager.env.reset(**reset_kwargs), "task_difficulty", "steps_remaining")
 
     def run_command(command: str) -> tuple[str, str, str]:
         """Execute a bash investigation command."""
@@ -69,18 +51,8 @@ def build_log_anomaly_tab(
             return "", "Command is required.", "{}"
         if web_manager.env.episode is None:
             return "", "Reset an episode first.", "{}"
-        observation = web_manager.env.step(web_manager.action_cls(action_type="bash", command=cmd))
-        obs = _obs_to_dict(observation)
-        state = web_manager.get_state()
-        summary = (
-            f"reward={obs.get('reward', 0.0)} done={obs.get('done')} "
-            f"steps_remaining={obs.get('steps_remaining')}"
-        )
-        return (
-            summary,
-            str(obs.get("command_output", "")),
-            json.dumps(state, indent=2, sort_keys=True),
-        )
+        action = web_manager.action_cls(action_type="bash", command=cmd)
+        return show(web_manager.env.step(action), "reward", "steps_remaining")
 
     def submit_answer(
         anomaly_type: str, component: str, start_time: str, end_time: str, confidence: float
@@ -96,18 +68,7 @@ def build_log_anomaly_tab(
             end_time=end_time.strip(),
             confidence=confidence,
         )
-        observation = web_manager.env.step(action)
-        obs = _obs_to_dict(observation)
-        state = web_manager.get_state()
-        summary = (
-            f"reward={obs.get('reward', 0.0)} done={obs.get('done')} "
-            f"answer_submitted={obs.get('answer_submitted')}"
-        )
-        return (
-            summary,
-            str(obs.get("command_output", "")),
-            json.dumps(state, indent=2, sort_keys=True),
-        )
+        return show(web_manager.env.step(action), "reward", "answer_submitted")
 
     with gr.Blocks() as tab:
         display_name = getattr(metadata, "title", None) or getattr(metadata, "name", "Environment")

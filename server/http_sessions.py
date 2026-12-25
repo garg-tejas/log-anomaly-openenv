@@ -16,7 +16,7 @@ from fastapi import APIRouter, FastAPI, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from baselines import run_baseline
-from grader import InvestigationGrader, TaskGenerator
+from grader import TaskGenerator
 from models import DifficultyLevel, LogAction, LogObservation
 from server.log_anomaly_environment import LogAnomalyEnvironment
 from server.registry import RESULTS
@@ -155,7 +155,7 @@ def install_routes(app: FastAPI) -> None:
     @router.get("/tasks", tags=["Environment Info"])
     def tasks() -> Dict[str, Any]:
         """List the graded tasks."""
-        return TaskGenerator(InvestigationGrader()).list_tasks()
+        return TaskGenerator().list_tasks()
 
     @router.get("/grade/{episode_id}", tags=["Environment Info"])
     def grade(episode_id: str) -> Dict[str, Any]:

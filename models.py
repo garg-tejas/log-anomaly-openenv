@@ -7,11 +7,10 @@ used in the Log Anomaly Investigation environment.
 These models inherit from the OpenEnv base classes for spec compliance.
 """
 
-from typing import Optional, List, Dict, Any
+from typing import Any, Dict, Optional
 from pydantic import Field, BaseModel
 from enum import Enum
 
-# Import OpenEnv base classes
 from openenv.core.env_server.interfaces import Action as _BaseAction
 from openenv.core.env_server.interfaces import Observation as _BaseObservation
 from openenv.core.env_server.interfaces import State as _BaseState
@@ -122,17 +121,14 @@ class LogObservation(_BaseObservation):
     stderr: str = Field(default="", description="Standard error output")
     exit_code: int = Field(default=0, description="Command exit code")
 
-    # Episode context (returned in metadata for cleaner interface)
-    # These are commonly accessed fields that we expose directly
+    # Episode context
     steps_remaining: int = Field(default=20, description="Number of steps remaining")
     total_steps: int = Field(default=20, description="Total steps allowed")
     answer_submitted: bool = Field(default=False, description="Whether answer was submitted")
     task_difficulty: str = Field(default="easy", description="Current task difficulty")
 
-    # Explicitly define inherited fields for type checker compatibility
-    done: bool = Field(default=False, description="Whether the episode has terminated")
+    # Narrower than the inherited bool | int | float | None
     reward: Optional[float] = Field(default=None, description="Reward signal from the last action")
-    metadata: Dict[str, Any] = Field(default_factory=dict, description="Additional metadata")
 
 
 # =============================================================================
@@ -160,14 +156,8 @@ class LogState(_BaseState):
 
 
 # =============================================================================
-# Legacy Models (for backward compatibility with existing code)
+# Internal Models (log lines, answers and results)
 # =============================================================================
-
-
-class BashCommand(BaseModel):
-    """A bash command to execute in the investigation environment."""
-
-    command: str = Field(..., description="The bash command to execute")
 
 
 class SubmitAnswer(BaseModel):
@@ -180,33 +170,6 @@ class SubmitAnswer(BaseModel):
     confidence: float = Field(default=1.0, ge=0.0, le=1.0, description="Confidence in answer")
 
 
-class InvestigationAction(BaseModel):
-    """Actions available to the agent during investigation (legacy format)."""
-
-    action_type: str = Field(..., description="Type of action: 'bash' or 'submit'")
-    bash_command: Optional[BashCommand] = Field(default=None, description="Bash command to execute")
-    answer: Optional[SubmitAnswer] = Field(default=None, description="Final answer to submit")
-
-    def to_log_action(self) -> LogAction:
-        """Convert to OpenEnv-compliant LogAction."""
-        if self.action_type == "bash" and self.bash_command:
-            return LogAction(
-                action_type="bash",
-                command=self.bash_command.command,
-            )
-        elif self.action_type == "submit" and self.answer:
-            return LogAction(
-                action_type="submit",
-                anomaly_type=self.answer.anomaly_type.value,
-                component=self.answer.component,
-                start_time=self.answer.start_time,
-                end_time=self.answer.end_time,
-                confidence=self.answer.confidence,
-            )
-        else:
-            return LogAction(action_type=self.action_type)
-
-
 class LogLine(BaseModel):
     """A single normalized log line."""
 
@@ -215,75 +178,6 @@ class LogLine(BaseModel):
     component: str = Field(..., description="Source component")
     message: str = Field(..., description="Raw log message")
     raw_line: str = Field(..., description="Original log line")
-
-
-class InvestigationObservation(BaseModel):
-    """Observation returned after each step (legacy format for baseline compatibility)."""
-
-    command_output: str = Field(default="", description="Output from the bash command")
-    command_history: List[Dict[str, Any]] = Field(
-        default_factory=list, description="History of all commands and outputs"
-    )
-    steps_remaining: int = Field(..., description="Number of steps remaining")
-    total_steps: int = Field(default=20, description="Total steps allowed")
-    answer_submitted: bool = Field(default=False, description="Whether answer was submitted")
-    task_difficulty: DifficultyLevel = Field(..., description="Current task difficulty")
-    episode_reward: float = Field(default=0.0, description="Cumulative reward so far")
-    mode: EnvironmentMode = Field(
-        default=EnvironmentMode.EVAL,
-        description="Environment mode (training=full feedback, eval=limited feedback)",
-    )
-    data_source: DataSource = Field(
-        default=DataSource.SYNTHETIC, description="Source of log data (synthetic or loghub)"
-    )
-    log_source: Optional[LogSource] = Field(
-        default=None, description="Specific log source if using LogHub data"
-    )
-    metadata: Dict[str, Any] = Field(default_factory=dict, description="Additional metadata")
-
-    def to_log_observation(self) -> LogObservation:
-        """Convert to OpenEnv-compliant LogObservation."""
-        return LogObservation(
-            command_output=self.command_output,
-            stderr="",
-            exit_code=0,
-            steps_remaining=self.steps_remaining,
-            total_steps=self.total_steps,
-            answer_submitted=self.answer_submitted,
-            task_difficulty=self.task_difficulty.value
-            if isinstance(self.task_difficulty, DifficultyLevel)
-            else self.task_difficulty,
-            done=self.answer_submitted,
-            reward=self.episode_reward,
-            metadata={
-                "command_history": self.command_history,
-                "mode": self.mode.value if isinstance(self.mode, EnvironmentMode) else self.mode,
-                "data_source": self.data_source.value
-                if isinstance(self.data_source, DataSource)
-                else self.data_source,
-                "log_source": self.log_source.value if self.log_source else None,
-                **self.metadata,
-            },
-        )
-
-
-class InvestigationState(BaseModel):
-    """Current state of the investigation environment (legacy format)."""
-
-    episode_id: str = Field(..., description="Unique episode identifier")
-    step_count: int = Field(default=0, description="Current step number")
-    log_file_path: Optional[str] = Field(default=None, description="Path to log file")
-    ground_truth: Optional[Dict[str, Any]] = Field(
-        default=None, description="Ground truth for grading"
-    )
-    task_id: Optional[str] = Field(default=None, description="Current task identifier")
-    mode: EnvironmentMode = Field(
-        default=EnvironmentMode.EVAL, description="Environment operating mode"
-    )
-    data_source: DataSource = Field(default=DataSource.SYNTHETIC, description="Source of log data")
-    log_source: Optional[LogSource] = Field(
-        default=None, description="Specific LogHub source if applicable"
-    )
 
 
 class EpisodeResult(BaseModel):

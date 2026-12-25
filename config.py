@@ -10,7 +10,7 @@ import os
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import List, Optional, Tuple
+from typing import Optional, Tuple
 
 from models import AnomalyType, DifficultyLevel
 
@@ -97,12 +97,6 @@ def parse_timestamp_strict(ts: str) -> datetime:
     """
     Parse a timestamp string into a datetime object, raising on failure.
 
-    Args:
-        ts: Timestamp string to parse
-
-    Returns:
-        Parsed datetime
-
     Raises:
         ValueError: If timestamp cannot be parsed with any known format
     """
@@ -155,8 +149,6 @@ REWARD_WRONG_TYPE_PENALTY = -0.1  # Small penalty for incorrect anomaly type
 REWARD_WRONG_COMPONENT_PENALTY = -0.1  # Small penalty for incorrect component
 REWARD_DECOY_PENALTY = -0.1  # Penalty for identifying decoy as primary anomaly
 REWARD_PERFECT_FAST_BONUS = 0.2  # Bonus for perfect + fast answer
-REWARD_REPEAT_COMMAND_PENALTY = -0.3  # Penalty for repeating same command (blocked)
-REWARD_REPEAT_WARNING_PENALTY = -0.1  # Warning penalty for first repeat
 
 # Step shaping configuration (dense intermediate rewards)
 STEP_REWARD_ENABLED = os.getenv("LOG_ANOMALY_STEP_REWARD_ENABLED", "true").lower() in (
@@ -182,28 +174,20 @@ class DifficultyConfig:
 
     num_lines: int
     intensity: float
-    window_size_factor: float
     allowed_anomaly_types: Tuple[AnomalyType, ...]
     num_decoys: int = 0  # Number of decoy anomalies to inject (hidden state)
-
-    @property
-    def anomaly_type_values(self) -> List[str]:
-        """Get anomaly types as string values."""
-        return [t.value for t in self.allowed_anomaly_types]
 
 
 DIFFICULTY_CONFIGS = {
     DifficultyLevel.EASY: DifficultyConfig(
         num_lines=500,
         intensity=0.8,
-        window_size_factor=0.3,
         allowed_anomaly_types=(AnomalyType.ERROR_SPIKE,),
         num_decoys=0,  # No decoys for easy mode
     ),
     DifficultyLevel.MEDIUM: DifficultyConfig(
         num_lines=1000,
         intensity=0.5,
-        window_size_factor=0.2,
         allowed_anomaly_types=(
             AnomalyType.ERROR_SPIKE,
             AnomalyType.MEMORY_LEAK,
@@ -217,7 +201,6 @@ DIFFICULTY_CONFIGS = {
     DifficultyLevel.HARD: DifficultyConfig(
         num_lines=2000,
         intensity=0.6,
-        window_size_factor=0.15,
         allowed_anomaly_types=(AnomalyType.CASCADE_FAILURE,),
         num_decoys=2,  # 2 decoys for hard mode
     ),
@@ -234,15 +217,7 @@ def get_difficulty_config(difficulty: DifficultyLevel) -> DifficultyConfig:
 # =============================================================================
 
 DEFAULT_MODEL = os.getenv("LOG_ANOMALY_DEFAULT_MODEL", "Qwen/Qwen3.5-4B")
-DEFAULT_BASE_URL = os.getenv("OPENAI_BASE_URL", "")
 HF_ROUTER_URL = "https://router.huggingface.co/v1"
-
-# LLM generation parameters
-# Optimized for Qwen3.5 native thinking mode (recommended by Qwen team)
-LLM_TEMPERATURE = float(os.getenv("LOG_ANOMALY_LLM_TEMPERATURE", "0.7"))
-LLM_MAX_TOKENS = int(os.getenv("LOG_ANOMALY_LLM_MAX_TOKENS", "8192"))
-LLM_TOP_P = float(os.getenv("LOG_ANOMALY_LLM_TOP_P", "0.95"))
-LLM_PRESENCE_PENALTY = float(os.getenv("LOG_ANOMALY_LLM_PRESENCE_PENALTY", "1.5"))
 
 # Output preview lengths for prompts
 # Increased significantly since modern LLMs have large context windows (262K for Qwen3.5)

@@ -92,7 +92,10 @@ def test_nan_is_rejected_and_costs_no_step(http):
 
 
 def test_tasks_and_baseline(http):
-    assert set(http.get("/tasks").json()) == {"easy", "medium", "hard"}
+    listed = http.get("/tasks").json()
+    assert set(listed) == {"easy", "medium", "hard"}
+    for task in listed.values():
+        assert set(task["action_schema"]) <= set(LogAction.model_fields)
     report = http.post("/baseline", json={"difficulty": "easy", "episodes": 2}).json()
     assert report["difficulties"]["easy"]["mean"] > 0.9
 
@@ -162,4 +165,4 @@ def test_openenv_yaml_matches_the_code():
     for level, settings in config.DIFFICULTY_CONFIGS.items():
         task = manifest["tasks"][level.value]
         assert task["num_lines"] == settings.num_lines
-        assert set(task["anomaly_types"]) == set(settings.anomaly_type_values)
+        assert set(task["anomaly_types"]) == {t.value for t in settings.allowed_anomaly_types}
